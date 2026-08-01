@@ -10,7 +10,16 @@ from aegis.config import (
 )
 from aegis.core.llm import llm
 from aegis.core.orchestrator import orchestrator
-from aegis.project import ProjectContextError, ProjectContextResolver
+from aegis.project import (
+    DEFAULT_MAX_CONTEXT_BYTES,
+    DEFAULT_MAX_FILES,
+    DEFAULT_MAX_FILE_BYTES,
+    ProjectContextError,
+    ProjectContextResolver,
+    RetrievalLimits,
+    SourceRetrievalError,
+    SourceRetriever,
+)
 from aegis.tools.registry import tool_registry
 from aegis.version import __version__
 
@@ -240,8 +249,39 @@ def plan(
         "--project",
         help="Indexed project ID, name, root, or direct directory path.",
     ),
+    with_source: bool = typer.Option(
+        False,
+        "--with-source",
+        help="Include bounded, read-only relevant source context.",
+    ),
+    max_files: int = typer.Option(
+        DEFAULT_MAX_FILES,
+        "--max-files",
+        min=1,
+        help="Maximum source files to include.",
+    ),
+    max_file_bytes: int = typer.Option(
+        DEFAULT_MAX_FILE_BYTES,
+        "--max-file-bytes",
+        min=1,
+        help="Maximum allowed size of a source candidate.",
+    ),
+    max_context_bytes: int = typer.Option(
+        DEFAULT_MAX_CONTEXT_BYTES,
+        "--max-context-bytes",
+        min=1,
+        help="Maximum encoded size of the complete source wrapper.",
+    ),
 ) -> None:
     """Create a structured execution plan without executing it."""
+
+    if with_source and project is None:
+        typer.secho(
+            "Planner source retrieval requires --project.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
 
     planner = PlannerAgent()
 
@@ -252,6 +292,7 @@ def plan(
     typer.echo("Planning...")
 
     project_context: str | None = None
+    context_result = None
     if project is not None:
         try:
             context_result = ProjectContextResolver().resolve(project)
@@ -267,6 +308,40 @@ def plan(
         for warning in context_result.warnings:
             typer.secho(
                 f"Project context warning: {warning}",
+                fg=typer.colors.YELLOW,
+                err=True,
+            )
+
+    if with_source:
+        try:
+            limits = RetrievalLimits(
+                max_files=max_files,
+                max_file_bytes=max_file_bytes,
+                max_context_bytes=max_context_bytes,
+            )
+            retrieval_root = (
+                project
+                if context_result.indexed_project_id is None
+                else context_result.project_root
+            )
+            source_result = SourceRetriever(
+                retrieval_root,
+                limits=limits,
+            ).retrieve(goal)
+        except (SourceRetrievalError, ValueError) as exc:
+            typer.secho(
+                f"Source retrieval error: {exc}",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
+        project_context = (
+            f"{project_context}\n\n{source_result.context}"
+        )
+        for warning in source_result.warnings:
+            typer.secho(
+                f"Source retrieval warning: {warning}",
                 fg=typer.colors.YELLOW,
                 err=True,
             )

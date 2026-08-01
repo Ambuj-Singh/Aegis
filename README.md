@@ -22,6 +22,7 @@ aegis chat
 aegis plan "Describe a safe implementation plan"
 aegis plan "Add an API endpoint" --project 1
 aegis plan "Add an API endpoint" --project ./example-project
+aegis plan "Add JWT authentication" --project . --with-source
 aegis tools list
 python -m aegis.cli --help
 pytest
@@ -42,6 +43,10 @@ project-index database configured by `PROJECT_INDEX_DATABASE_PATH`.
 Planner project context is also read-only: indexed metadata is queried through
 a read-only SQLite connection, direct paths are never indexed, and fresh scans
 include aggregate metadata only—not filenames or source contents.
+Source retrieval is opt-in with `--with-source`. It applies strict containment,
+secret/binary/generated-file exclusions, deterministic relevance scoring, and
+encoded context limits. Use `--max-files`, `--max-file-bytes`, and
+`--max-context-bytes` to reduce or expand the defaults.
 
 ## Implemented
 
@@ -49,6 +54,7 @@ include aggregate metadata only—not filenames or source contents.
 - Persistent chat history in a local SQLAlchemy/SQLite database.
 - A planner that parses and validates structured model output.
 - Optional read-only indexed or direct-path project context for planning.
+- Opt-in bounded source retrieval for project-aware planning.
 - Project scanning, summaries, and CLI management of a separate SQLite project
   index.
 - Project-contained file listing, reading, and text search tools.

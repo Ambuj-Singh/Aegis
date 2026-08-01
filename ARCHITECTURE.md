@@ -14,6 +14,10 @@ CLI plan
      -> optional read-only project-context resolver
         -> persisted aggregate metadata via SQLite read-only mode
         -> fresh aggregate ProjectScanner metadata
+     -> optional source retriever (`--with-source` only)
+        -> contained candidate enumeration
+        -> deterministic keyword scoring
+        -> bounded UTF-8 excerpts in a separate untrusted-data wrapper
      -> Ollama provider
 
 CLI tools
@@ -35,6 +39,11 @@ Planner project context contains only aggregate scanner/index metadata. It is
 wrapped as explicitly untrusted, deterministic JSON. It contains no filenames,
 file contents, environment variables, Git history, or secrets and cannot change
 the planner response schema or validation contract.
+
+Source retrieval is never automatic. It rejects every symlink and excludes
+secrets, databases, binary/non-UTF-8 files, generated output, dependencies, and
+oversized files. Only relative paths and bounded excerpts enter the source
+wrapper; warnings remain outside model context.
 
 ## Storage
 

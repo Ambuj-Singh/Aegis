@@ -22,6 +22,7 @@ class ProjectContextError(RuntimeError):
 @dataclass(frozen=True, slots=True)
 class ProjectContextResult:
     context: str
+    project_root: Path
     warnings: tuple[str, ...] = ()
     indexed_project_id: int | None = None
 
@@ -147,6 +148,7 @@ class ProjectContextResolver:
         }
         return ProjectContextResult(
             context=self._format_context(payload),
+            project_root=record.root.resolve(),
             warnings=warnings,
             indexed_project_id=record.id,
         )
@@ -165,7 +167,10 @@ class ProjectContextResolver:
             "persisted_metadata": None,
             "selection": "direct_path",
         }
-        return ProjectContextResult(context=self._format_context(payload))
+        return ProjectContextResult(
+            context=self._format_context(payload),
+            project_root=project.root,
+        )
 
     @staticmethod
     def _persisted_metadata(record: IndexedProjectRecord) -> dict[str, object]:

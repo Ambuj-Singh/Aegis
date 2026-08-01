@@ -11,6 +11,7 @@
 - [x] Project scanner and project-index Python API
 - [x] Project scanning and index-management CLI
 - [x] Read-only project context for planner requests
+- [x] Opt-in safe source retrieval for planner requests
 - [x] Stabilization test baseline
 
 ## Incomplete or disabled

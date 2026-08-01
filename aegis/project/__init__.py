@@ -5,11 +5,36 @@ from aegis.project.indexer import (
     format_indexed_project,
 )
 from aegis.project.models import FileInfo, ProjectInfo
+from aegis.project.context import (
+    ProjectContextError,
+    ProjectContextResolver,
+    ProjectContextResult,
+)
 from aegis.project.scanner import ProjectScanner
 from aegis.project.summary import format_project_summary
+from aegis.project.retrieval import (
+    BoundedFileRead,
+    CandidateListing,
+    DEFAULT_MAX_CONTEXT_BYTES,
+    DEFAULT_MAX_FILES,
+    DEFAULT_MAX_FILE_BYTES,
+    RetrievalLimits,
+    RetrievedSource,
+    SearchMatch,
+    SearchResult,
+    SourceCandidate,
+    SourceRetrievalError,
+    SourceRetrievalResult,
+    SourceRetriever,
+)
 
 __all__ = [
     'FileInfo',
+    'BoundedFileRead',
+    'CandidateListing',
+    'DEFAULT_MAX_CONTEXT_BYTES',
+    'DEFAULT_MAX_FILES',
+    'DEFAULT_MAX_FILE_BYTES',
     'IndexedProjectRecord',
     'ProjectInfo',
     'ProjectContextError',
@@ -18,11 +43,14 @@ __all__ = [
     'ProjectIndexer',
     'ProjectIndexRepository',
     'ProjectScanner',
+    'RetrievalLimits',
+    'RetrievedSource',
+    'SearchMatch',
+    'SearchResult',
+    'SourceCandidate',
+    'SourceRetrievalError',
+    'SourceRetrievalResult',
+    'SourceRetriever',
     'format_indexed_project',
     'format_project_summary',
 ]
-from aegis.project.context import (
-    ProjectContextError,
-    ProjectContextResolver,
-    ProjectContextResult,
-)

@@ -56,6 +56,7 @@ def test_resolves_indexed_project(
     payload = context_payload(result.context)
 
     assert result.indexed_project_id == project_id
+    assert result.project_root == root.resolve()
     assert result.warnings == ()
     assert payload["selection"] == "indexed"
     assert payload["persisted_metadata"]["project_id"] == project_id
@@ -79,6 +80,7 @@ def test_direct_path_is_read_only_and_not_indexed(tmp_path: Path) -> None:
     assert payload["selection"] == "direct_path"
     assert payload["persisted_metadata"] is None
     assert result.indexed_project_id is None
+    assert result.project_root == root.resolve()
     assert not database.exists()
     assert not database.parent.exists()
     after = (
