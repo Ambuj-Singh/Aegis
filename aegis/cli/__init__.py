@@ -25,7 +25,7 @@ from aegis.tools.registry import tool_registry
 from aegis.version import __version__
 
 app = typer.Typer(
-    help="Aegis Personal AI Assistant",
+    help="Aegis local-first software engineering assistant.",
     no_args_is_help=True,
 )
 
@@ -63,7 +63,7 @@ def models() -> None:
 
     try:
         installed = llm.installed_models()
-    except Exception as exc:
+    except RuntimeError as exc:
         typer.secho(
             f"Ollama error: {exc}",
             fg=typer.colors.RED,
@@ -213,20 +213,6 @@ def search_files(
     _print_tool_result(result)
 
 
-@tools_app.command("run")
-def run_terminal(
-    command: str = typer.Argument(...),
-) -> None:
-    """Run an approved read-only terminal command."""
-
-    result = tool_registry.execute(
-        "terminal",
-        command=command,
-    )
-
-    _print_tool_result(result)
-
-
 def _print_tool_result(result) -> None:
     if result.output:
         typer.echo(result.output)
@@ -356,7 +342,7 @@ def plan(
                 goal,
                 project_context=project_context,
             )
-    except Exception as exc:
+    except (RuntimeError, ValueError) as exc:
         typer.secho(
             f"Planner error: {exc}",
             fg=typer.colors.RED,

@@ -1,7 +1,8 @@
 # Aegis
 
-Aegis is an early local-first AI assistant prototype. Its current working
-surface is a Typer command-line application backed by a local Ollama service.
+Aegis 0.1.0b1 is a controlled first beta of a local-first AI-assisted software
+engineering CLI backed by a local Ollama service. It provides a complete,
+human-approved plan → propose → apply → validate → review workflow.
 
 ## Installation
 
@@ -34,6 +35,26 @@ aegis tools list
 python -m aegis.cli --help
 pytest
 ```
+
+`aegis version` must report `0.1.0b1`. The default coding model is
+`qwen3-coder:latest`; chat routing uses `gemma3:4b`. See the
+[beta guide](docs/BETA.md) for WSL/Linux setup, required model pulls, the demo,
+and the complete first-run walkthrough.
+
+## Configuration
+
+| Variable | Default |
+|---|---|
+| `AEGIS_PROJECT_ROOT` | Current working directory |
+| `AEGIS_OLLAMA_URL` | `http://localhost:11434` |
+| `AEGIS_FAST_MODEL` | `gemma3:4b` |
+| `AEGIS_CODING_MODEL` | `qwen3-coder:latest` |
+| `AEGIS_VISION_MODEL` | `qwen3-vl:8b` |
+
+Whitespace-only Ollama/model overrides fall back to their defaults. Database
+locations are derived from `AEGIS_PROJECT_ROOT`: `aegis.db` stores chat history
+and `data/project_index.db` stores the separate project index. Informational
+imports and help/version commands do not create either database.
 
 Project inspection and indexing commands:
 
@@ -122,3 +143,16 @@ Runtime database files are created only when their corresponding persistence
 features are used. See `ARCHITECTURE.md` for boundaries and storage details.
 Paths default to the current working directory; set `AEGIS_PROJECT_ROOT` to
 select a project explicitly.
+
+## Beta safety and limitations
+
+Read [docs/SECURITY.md](docs/SECURITY.md) before applying generated changes.
+Validation uses a narrow allowlist and never invokes a shell, but approved
+project tests and build scripts execute project-controlled code without an OS or
+network sandbox. Application failures attempt rollback; validation or reviewer
+failures occur after successful application and do not roll back automatically.
+Reviewer verdicts are advisory. Browser, Discord, Git automation, autonomous
+remediation, embeddings, and long-term memory are outside this beta.
+
+Release history is recorded in [CHANGELOG.md](CHANGELOG.md). Run
+`scripts/beta_check.sh` for the temporary-only release verification workflow.

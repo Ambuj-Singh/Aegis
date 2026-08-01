@@ -6,6 +6,14 @@ import sys
 from aegis import config
 
 
+OLLAMA_ENVIRONMENT = {
+    "AEGIS_OLLAMA_URL": "http://localhost:11434",
+    "AEGIS_FAST_MODEL": "gemma3:4b",
+    "AEGIS_CODING_MODEL": "qwen3-coder:latest",
+    "AEGIS_VISION_MODEL": "qwen3-vl:8b",
+}
+
+
 def test_paths_default_to_current_project() -> None:
     expected_root = Path.cwd().resolve()
     assert config.PROJECT_ROOT == expected_root
@@ -25,3 +33,52 @@ def test_project_root_environment_override(tmp_path: Path) -> None:
     )
     assert result.returncode == 0
     assert result.stdout.strip() == str(tmp_path.resolve())
+
+
+def read_model_config(overrides: dict[str, str]) -> dict[str, str]:
+    env = os.environ.copy()
+    for name in OLLAMA_ENVIRONMENT:
+        env.pop(name, None)
+    env.update(overrides)
+    script = (
+        "import json; from aegis import config; "
+        "print(json.dumps({"
+        "'AEGIS_OLLAMA_URL': config.OLLAMA_URL,"
+        "'AEGIS_FAST_MODEL': config.FAST_MODEL,"
+        "'AEGIS_CODING_MODEL': config.CODING_MODEL,"
+        "'AEGIS_VISION_MODEL': config.VISION_MODEL"
+        "}, sort_keys=True))"
+    )
+    result = run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    import json
+
+    return json.loads(result.stdout)
+
+
+def test_ollama_and_model_environment_overrides() -> None:
+    assert read_model_config(
+        {
+            "AEGIS_OLLAMA_URL": " https://ollama.example.test/ ",
+            "AEGIS_FAST_MODEL": " fast:test ",
+            "AEGIS_CODING_MODEL": " coding:test ",
+            "AEGIS_VISION_MODEL": " vision:test ",
+        }
+    ) == {
+        "AEGIS_OLLAMA_URL": "https://ollama.example.test",
+        "AEGIS_FAST_MODEL": "fast:test",
+        "AEGIS_CODING_MODEL": "coding:test",
+        "AEGIS_VISION_MODEL": "vision:test",
+    }
+
+
+def test_whitespace_model_overrides_use_documented_defaults() -> None:
+    assert read_model_config({name: " \t " for name in OLLAMA_ENVIRONMENT}) == (
+        OLLAMA_ENVIRONMENT
+    )

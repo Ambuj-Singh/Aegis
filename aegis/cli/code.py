@@ -54,7 +54,10 @@ def code(
     yes: bool = typer.Option(
         False,
         "--yes",
-        help="Approve application non-interactively; requires --apply.",
+        help=(
+            "Approve requested application and validation confirmations "
+            "non-interactively; requires --apply."
+        ),
     ),
     dry_run: bool = typer.Option(
         False,
@@ -121,7 +124,7 @@ def code(
         help="Maximum encoded patch size for each change.",
     ),
 ) -> None:
-    """Generate a validated, read-only patch proposal for human review."""
+    """Propose and optionally apply, validate, and review a project change."""
     if dry_run and not apply:
         _fail("--dry-run requires --apply.")
     if yes and not apply:

@@ -1,5 +1,9 @@
 # Architecture
 
+Aegis 0.1.0b1 packages the implemented paths below as a controlled beta. The
+canonical distribution version is the literal in `aegis/version.py`; setuptools
+reads that attribute dynamically without importing runtime CLI components.
+
 ## Implemented runtime paths
 
 ```text
@@ -137,6 +141,18 @@ The stores intentionally remain separate. Their paths are defined centrally in
 persistence component is instantiated, not during informational imports.
 The project root defaults to the current working directory and can be overridden
 with `AEGIS_PROJECT_ROOT`.
+
+The Ollama endpoint and configured model names retain local defaults and may be
+overridden with `AEGIS_OLLAMA_URL`, `AEGIS_FAST_MODEL`,
+`AEGIS_CODING_MODEL`, and `AEGIS_VISION_MODEL`. Empty or whitespace-only values
+fall back to defaults. These settings introduce no credentials or remote-provider
+configuration.
+
+Release builds are produced from isolated source copies. The wheel contains the
+runtime `aegis` packages; the source distribution additionally includes the beta
+and security documentation, deterministic demo, beta check script, and tests.
+Databases, caches, virtual environments, executor artifacts, backups, restore
+snapshots, local model files, and generated test/build output are excluded.
 
 ## Planned, not implemented
 

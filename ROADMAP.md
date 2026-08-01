@@ -1,5 +1,13 @@
 # Roadmap
 
+## Controlled beta status
+
+- [x] Aegis 0.1.0b1 release metadata and documentation
+- [x] End-to-end deterministic acceptance coverage
+- [x] Isolated wheel and source-distribution verification
+- [x] Fresh installed-wheel CLI and import smoke checks
+- [x] Reproducible temporary-only beta check
+
 ## Implemented foundations
 
 - [x] Python package and CLI bootstrap

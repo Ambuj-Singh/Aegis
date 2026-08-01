@@ -239,7 +239,7 @@ def configure_fakes(monkeypatch, tmp_path: Path) -> None:
 def test_code_command_is_registered() -> None:
     result = CliRunner().invoke(app, ["code", "--help"])
     assert result.exit_code == 0
-    assert "read-only patch proposal" in result.stdout
+    assert "optionally apply, validate, and review" in result.stdout
     assert "--project" in result.stdout
     assert "--no-plan" in result.stdout
     assert "--apply" in result.stdout
