@@ -23,6 +23,8 @@ aegis plan "Describe a safe implementation plan"
 aegis plan "Add an API endpoint" --project 1
 aegis plan "Add an API endpoint" --project ./example-project
 aegis plan "Add JWT authentication" --project . --with-source
+aegis code "Add JWT authentication" --project .
+aegis code "Add JWT authentication" --project . --no-plan
 aegis tools list
 python -m aegis.cli --help
 pytest
@@ -48,6 +50,16 @@ secret/binary/generated-file exclusions, deterministic relevance scoring, and
 encoded context limits. Use `--max-files`, `--max-file-bytes`, and
 `--max-context-bytes` to reduce or expand the defaults.
 
+`aegis code` is a strictly read-only proposal command. It always retrieves
+bounded permitted source, runs the validated planner by default, and asks the
+coder model for structured unified-diff proposals. `--no-plan` skips only the
+planner. Proposed patches and validation commands are displayed as untrusted
+review material; Aegis does not apply, simulate, or execute them. A create
+proposal may name missing parent directories when every existing ancestor and
+the complete target path are permitted; the command does not create those
+directories. Limits are configurable with the source options plus
+`--max-changes` and `--max-patch-bytes`.
+
 ## Implemented
 
 - Streaming chat through Ollama with keyword-based model routing.
@@ -55,6 +67,7 @@ encoded context limits. Use `--max-files`, `--max-file-bytes`, and
 - A planner that parses and validates structured model output.
 - Optional read-only indexed or direct-path project context for planning.
 - Opt-in bounded source retrieval for project-aware planning.
+- Read-only, validated coder patch proposals with optional planner bypass.
 - Project scanning, summaries, and CLI management of a separate SQLite project
   index.
 - Project-contained file listing, reading, and text search tools.
@@ -64,8 +77,9 @@ encoded context limits. Use `--max-files`, `--max-file-bytes`, and
 - Tools are manual CLI utilities and are not connected to the orchestrator.
 - The terminal tool is not registered because its current allowlist is not a
   sufficient execution sandbox.
-- Vision input, Discord, browser/Git integrations, specialist agents, memory
-  agents, and skill execution are not implemented.
+- Patch application and validation-command execution are not implemented.
+- Vision input, Discord, browser/Git integrations, additional specialist
+  agents, memory agents, and skill execution are not implemented.
 
 Runtime database files are created only when their corresponding persistence
 features are used. See `ARCHITECTURE.md` for boundaries and storage details.

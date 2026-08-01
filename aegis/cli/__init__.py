@@ -1,6 +1,7 @@
 import typer
 
 from aegis.agents.planner import PlannerAgent
+from aegis.cli.code import code
 from aegis.cli.project import project_app
 
 from aegis.config import (
@@ -37,6 +38,7 @@ app.add_typer(
     tools_app,
     name="tools",
 )
+app.command("code")(code)
 app.add_typer(
     project_app,
     name="project",

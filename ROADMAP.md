@@ -12,6 +12,7 @@
 - [x] Project scanning and index-management CLI
 - [x] Read-only project context for planner requests
 - [x] Opt-in safe source retrieval for planner requests
+- [x] Read-only coder patch proposals with validated target paths and limits
 - [x] Stabilization test baseline
 
 ## Incomplete or disabled
@@ -19,6 +20,7 @@
 - [ ] Safe terminal execution model (current tool is not registered)
 - [ ] Vision input path
 - [ ] Explicit chat session selection and lifecycle commands
+- [ ] Reviewed patch application and validation execution workflow
 
 ## Planned
 
@@ -26,5 +28,5 @@
 - [ ] Git integration
 - [ ] Browser integration
 - [ ] Tool-enabled orchestration
-- [ ] Coder, researcher, reviewer, security, and memory agents
+- [ ] Researcher, reviewer, security, and memory agents
 - [ ] Skill execution and distillation

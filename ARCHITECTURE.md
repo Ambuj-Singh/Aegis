@@ -20,6 +20,15 @@ CLI plan
         -> bounded UTF-8 excerpts in a separate untrusted-data wrapper
      -> Ollama provider
 
+CLI code
+  -> read-only project-context resolver
+  -> bounded source retriever
+  -> validated Planner agent result (unless `--no-plan`)
+  -> Coder agent
+     -> bounded structured JSON proposal validation
+     -> contained target and exact patch-header validation
+  -> inert human-readable patch and command display
+
 CLI tools
   -> Tool registry
      -> contained filesystem list/read/search tools
@@ -45,6 +54,16 @@ secrets, databases, binary/non-UTF-8 files, generated output, dependencies, and
 oversized files. Only relative paths and bounded excerpts enter the source
 wrapper; warnings remain outside model context.
 
+The coder path is proposal-only. Project metadata, source excerpts, and the
+optional structured planner result use separate untrusted-data boundaries; the
+planner's raw response is never forwarded. Proposed target paths reuse source
+retrieval containment and exclusions. Existing files are required for modify
+and delete; create targets must be absent. Missing create-parent directories
+are allowed only beneath permitted, non-symlink ancestors and are never
+created. Patch validation checks size and exact old/new headers for the declared
+target but does not apply, deeply parse, or simulate diff contents. Suggested
+validation commands are display-only strings and are never executed.
+
 ## Storage
 
 - `aegis.db`: SQLAlchemy tables `sessions` and `messages` for chat history.
@@ -59,5 +78,6 @@ with `AEGIS_PROJECT_ROOT`.
 ## Planned, not implemented
 
 Discord, browser and Git integrations, vision input, autonomous tool use,
-specialist agents, long-term memory agents, and executable skills are future
-work. Empty package directories are placeholders, not working components.
+patch application, additional specialist agents, long-term memory agents, and
+executable skills are future work. Empty package directories are placeholders,
+not working components.

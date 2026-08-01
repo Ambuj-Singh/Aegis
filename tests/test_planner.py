@@ -35,6 +35,16 @@ def test_parse_fenced_json() -> None:
     assert parsed == {"steps": []}
 
 
+def test_parse_embedded_json_behavior_is_preserved() -> None:
+    parsed = PlannerAgent._parse_json('prefix {"steps": []} suffix')
+    assert parsed == {"steps": []}
+
+
+def test_parse_error_wording_is_preserved() -> None:
+    with pytest.raises(RuntimeError, match="Planner did not return a JSON object"):
+        PlannerAgent._parse_json("not json")
+
+
 def test_build_valid_plan() -> None:
     plan = PlannerAgent._build_plan(valid_payload(), "Original", "raw")
     assert plan.complexity == "low"

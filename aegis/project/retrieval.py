@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from aegis.project.scanner import LANGUAGE_BY_EXTENSION
 
@@ -310,6 +310,87 @@ class SourceRetriever:
             end_line=actual_end,
             truncated=truncated,
         )
+
+    def validate_proposal_target(
+        self,
+        relative_path: str,
+        operation: str,
+    ) -> str:
+        """Validate a proposed target without modifying or creating it."""
+        normalized = self._normalize_proposal_path(relative_path)
+        parts = PurePosixPath(normalized).parts
+        if any(part.casefold() in EXCLUDED_DIRECTORIES for part in parts[:-1]):
+            raise SourceRetrievalError(
+                f"Proposal target uses an excluded directory: {normalized}"
+            )
+        if self._excluded_file_name(Path(parts[-1])):
+            raise SourceRetrievalError(
+                f"Proposal target is an excluded file: {normalized}"
+            )
+
+        lexical = self.root.joinpath(*parts)
+        current = self.root
+        for part in parts:
+            current = current / part
+            if current.is_symlink():
+                raise SourceRetrievalError(
+                    f"Symlink traversal is not allowed: {normalized}"
+                )
+
+        resolved = lexical.resolve(strict=False)
+        try:
+            resolved.relative_to(self.root)
+        except ValueError as exc:
+            raise SourceRetrievalError(
+                f"Proposal target is outside project root: {normalized}"
+            ) from exc
+
+        parent = lexical.parent
+        while parent != self.root and not parent.exists():
+            parent = parent.parent
+        if parent.exists() and not parent.is_dir():
+            raise SourceRetrievalError(
+                f"Proposal target parent is not a directory: {normalized}"
+            )
+
+        if operation == "create":
+            if lexical.exists():
+                raise SourceRetrievalError(
+                    f"Create target already exists: {normalized}"
+                )
+        elif operation in {"modify", "delete"}:
+            self.read_range(normalized)
+        else:
+            raise SourceRetrievalError(
+                f"Unsupported proposal operation: {operation}"
+            )
+        return normalized
+
+    @staticmethod
+    def _normalize_proposal_path(relative_path: str) -> str:
+        value = relative_path.strip()
+        if (
+            not value
+            or "\\" in value
+            or any(
+                ord(character) < 32 or ord(character) == 127
+                for character in value
+            )
+        ):
+            raise SourceRetrievalError(
+                "Proposal target must be a relative POSIX path."
+            )
+        raw_parts = value.split("/")
+        if value.startswith("/") or any(part == ".." for part in raw_parts):
+            raise SourceRetrievalError(
+                f"Proposal target must remain inside the project: {relative_path}"
+            )
+        normalized = PurePosixPath(value).as_posix()
+        if normalized in {"", "."}:
+            raise SourceRetrievalError(
+                "Proposal target must name a file."
+            )
+        return normalized
 
     def select_relevant(
         self,

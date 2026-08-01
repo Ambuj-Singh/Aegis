@@ -1,10 +1,9 @@
-import json
-import re
 from collections.abc import Iterable
 from typing import Any
 
 from aegis.config import CODING_MODEL
 from aegis.core.llm import llm
+from aegis.core.json_response import parse_json_object
 from aegis.providers.base import ChatMessage
 
 from .models import ExecutionPlan, PlanStep
@@ -131,45 +130,7 @@ class PlannerAgent:
 
     @staticmethod
     def _parse_json(raw_response: str) -> dict[str, Any]:
-        cleaned = raw_response.strip()
-
-        fenced_match = re.search(
-            r"```(?:json)?\s*(\{.*\})\s*```",
-            cleaned,
-            flags=re.DOTALL | re.IGNORECASE,
-        )
-
-        if fenced_match:
-            cleaned = fenced_match.group(1)
-
-        try:
-            parsed = json.loads(cleaned)
-        except json.JSONDecodeError:
-            first_brace = cleaned.find("{")
-            last_brace = cleaned.rfind("}")
-
-            if first_brace == -1 or last_brace <= first_brace:
-                raise RuntimeError(
-                    "Planner did not return a JSON object.\n\n"
-                    f"Raw response:\n{raw_response}"
-                )
-
-            candidate = cleaned[first_brace:last_brace + 1]
-
-            try:
-                parsed = json.loads(candidate)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError(
-                    "Planner returned invalid JSON.\n\n"
-                    f"Raw response:\n{raw_response}"
-                ) from exc
-
-        if not isinstance(parsed, dict):
-            raise RuntimeError(
-                "Planner response must be a JSON object."
-            )
-
-        return parsed
+        return parse_json_object(raw_response, "Planner")
 
     @staticmethod
     def _build_plan(

@@ -198,3 +198,23 @@ def test_context_uses_relative_paths_only(tmp_path: Path) -> None:
 
     assert payload["files"][0]["relative_path"] == "src/auth.py"
     assert str(root.resolve()) not in result.context
+
+
+def test_proposal_target_policy_reuses_exclusions_and_is_read_only(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "app.py").write_text("safe")
+    retriever = SourceRetriever(root)
+
+    assert retriever.validate_proposal_target("app.py", "modify") == "app.py"
+    assert retriever.validate_proposal_target(
+        "missing/new.py", "create"
+    ) == "missing/new.py"
+    assert not (root / "missing").exists()
+
+    with pytest.raises(SourceRetrievalError, match="excluded directory"):
+        retriever.validate_proposal_target("node_modules/new.js", "create")
+    with pytest.raises(SourceRetrievalError, match="excluded file"):
+        retriever.validate_proposal_target("nested/.env", "create")
