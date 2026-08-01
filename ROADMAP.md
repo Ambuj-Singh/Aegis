@@ -9,12 +9,12 @@
 - [x] Structured planner
 - [x] Contained filesystem tools
 - [x] Project scanner and project-index Python API
+- [x] Project scanning and index-management CLI
 - [x] Stabilization test baseline
 
 ## Incomplete or disabled
 
 - [ ] Safe terminal execution model (current tool is not registered)
-- [ ] Project-index CLI commands
 - [ ] Vision input path
 - [ ] Explicit chat session selection and lifecycle commands
 

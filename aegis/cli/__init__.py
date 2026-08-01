@@ -1,6 +1,7 @@
 import typer
 
 from aegis.agents.planner import PlannerAgent
+from aegis.cli.project import project_app
 
 from aegis.config import (
     CODING_MODEL,
@@ -25,6 +26,10 @@ tools_app = typer.Typer(
 app.add_typer(
     tools_app,
     name="tools",
+)
+app.add_typer(
+    project_app,
+    name="project",
 )
 
 

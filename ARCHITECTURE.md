@@ -17,12 +17,14 @@ CLI tools
   -> Tool registry
      -> contained filesystem list/read/search tools
 
-Project scanner/indexer Python API
+CLI project commands / project scanner-indexer Python API
   -> recursive metadata scanner
   -> separate sqlite3 project-index store
 ```
 
-The planner does not sit in the chat path. Tools are invoked only by explicit
+The `project scan` command uses only the scanner and does not construct or write
+to the project-index database. Index, list, show, and remove construct the
+project repository lazily. The planner does not sit in the chat path. Tools are invoked only by explicit
 CLI commands and are not available to the orchestrator or model. The terminal
 implementation remains in source for future redesign but is not registered.
 

@@ -25,12 +25,26 @@ python -m aegis.cli --help
 pytest
 ```
 
+Project inspection and indexing commands:
+
+```bash
+aegis project scan /path/to/project
+aegis project index /path/to/project
+aegis project list
+aegis project show 1
+aegis project remove 1
+```
+
+`project scan` is read-only. The other project commands use the separate
+project-index database configured by `PROJECT_INDEX_DATABASE_PATH`.
+
 ## Implemented
 
 - Streaming chat through Ollama with keyword-based model routing.
 - Persistent chat history in a local SQLAlchemy/SQLite database.
 - A planner that parses and validates structured model output.
-- Project scanning, summaries, and a separate SQLite project index.
+- Project scanning, summaries, and CLI management of a separate SQLite project
+  index.
 - Project-contained file listing, reading, and text search tools.
 
 ## Incomplete or deliberately disabled
@@ -38,7 +52,6 @@ pytest
 - Tools are manual CLI utilities and are not connected to the orchestrator.
 - The terminal tool is not registered because its current allowlist is not a
   sufficient execution sandbox.
-- Project indexing has a Python API but no CLI command.
 - Vision input, Discord, browser/Git integrations, specialist agents, memory
   agents, and skill execution are not implemented.
 
