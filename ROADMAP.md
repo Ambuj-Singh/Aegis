@@ -13,6 +13,7 @@
 - [x] Read-only project context for planner requests
 - [x] Opt-in safe source retrieval for planner requests
 - [x] Read-only coder patch proposals with validated target paths and limits
+- [x] Approval-based patch executor with dry run and rollback
 - [x] Stabilization test baseline
 
 ## Incomplete or disabled
@@ -20,7 +21,7 @@
 - [ ] Safe terminal execution model (current tool is not registered)
 - [ ] Vision input path
 - [ ] Explicit chat session selection and lifecycle commands
-- [ ] Reviewed patch application and validation execution workflow
+- [ ] Validation-command execution workflow
 
 ## Planned
 

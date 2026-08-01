@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import os
+import stat
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 from aegis.agents.planner import ExecutionPlan
@@ -11,7 +15,12 @@ from aegis.core.llm import llm
 from aegis.project.retrieval import SourceRetrievalError, SourceRetriever
 from aegis.providers.base import ChatMessage
 
-from .models import CoderLimits, PatchChange, PatchProposal
+from .models import (
+    CoderLimits,
+    ExpectedFileState,
+    PatchChange,
+    PatchProposal,
+)
 
 
 PLANNER_CONTEXT_START = "<AEGIS_PLANNER_RESULT_UNTRUSTED_DATA>"
@@ -176,7 +185,7 @@ class CoderAgent:
                 raw_change.get("path"), f"change {index} path"
             )
             try:
-                normalized_path = retriever.validate_proposal_target(
+                normalized_path, resolved_path = retriever.resolve_proposal_target(
                     requested_path,
                     operation,
                 )
@@ -207,8 +216,19 @@ class CoderAgent:
                     f"{patch_bytes} > {limits.max_patch_bytes} bytes."
                 )
             cls._validate_patch_headers(patch, normalized_path, operation, index)
+            expected_state = cls._capture_expected_state(
+                resolved_path,
+                operation,
+                index,
+            )
             changes.append(
-                PatchChange(normalized_path, operation, reason, patch)
+                PatchChange(
+                    normalized_path,
+                    operation,
+                    reason,
+                    patch,
+                    expected_state,
+                )
             )
 
         commands = cls._string_list(
@@ -219,7 +239,89 @@ class CoderAgent:
         risks = cls._string_list(
             payload.get("risks", []), "risks", limits.max_risks
         )
-        return PatchProposal(summary, tuple(changes), commands, risks)
+        return PatchProposal(
+            summary,
+            tuple(changes),
+            commands,
+            risks,
+            validation_version=1,
+        )
+
+    @staticmethod
+    def _capture_expected_state(
+        resolved_path: Path,
+        operation: str,
+        index: int,
+    ) -> ExpectedFileState:
+        path = resolved_path
+        if operation == "create":
+            if os.path.lexists(path):
+                raise RuntimeError(
+                    f"Coder change {index} create target appeared during validation."
+                )
+            return ExpectedFileState(path, False, "absent")
+
+        descriptor = -1
+        try:
+            descriptor = os.open(
+                path,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            )
+            before = os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode):
+                raise RuntimeError(
+                    f"Coder change {index} target is not a regular file."
+                )
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                data = stream.read()
+            data.decode("utf-8", errors="strict")
+            after = os.fstat(descriptor)
+            lexical_after = path.lstat()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise RuntimeError(
+                f"Coder change {index} target state cannot be captured: {exc}"
+            ) from exc
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+
+        identity_before = (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+        )
+        identity_after = (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+        )
+        lexical_identity = (
+            lexical_after.st_dev,
+            lexical_after.st_ino,
+            lexical_after.st_size,
+            lexical_after.st_mtime_ns,
+        )
+        if (
+            identity_before != identity_after
+            or identity_after != lexical_identity
+            or not stat.S_ISREG(lexical_after.st_mode)
+            or len(data) != after.st_size
+        ):
+            raise RuntimeError(
+                f"Coder change {index} target changed during validation."
+            )
+        return ExpectedFileState(
+            resolved_path=path,
+            exists=True,
+            file_type="regular",
+            size=after.st_size,
+            mtime_ns=after.st_mtime_ns,
+            sha256=hashlib.sha256(data).hexdigest(),
+            device=after.st_dev,
+            inode=after.st_ino,
+        )
 
     @staticmethod
     def _required_string(value: Any, field: str) -> str:

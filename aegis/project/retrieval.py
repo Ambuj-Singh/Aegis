@@ -317,6 +317,19 @@ class SourceRetriever:
         operation: str,
     ) -> str:
         """Validate a proposed target without modifying or creating it."""
+        normalized, _ = self.resolve_proposal_target(relative_path, operation)
+        return normalized
+
+    def resolve_proposal_target(
+        self,
+        relative_path: str,
+        operation: str,
+    ) -> tuple[str, Path]:
+        """Resolve a proposal target after applying the retrieval policy."""
+        if self.root.is_symlink() or not self.root.is_dir():
+            raise SourceRetrievalError(
+                "Resolved project root is no longer a safe directory."
+            )
         normalized = self._normalize_proposal_path(relative_path)
         parts = PurePosixPath(normalized).parts
         if any(part.casefold() in EXCLUDED_DIRECTORIES for part in parts[:-1]):
@@ -364,7 +377,7 @@ class SourceRetriever:
             raise SourceRetrievalError(
                 f"Unsupported proposal operation: {operation}"
             )
-        return normalized
+        return normalized, resolved
 
     @staticmethod
     def _normalize_proposal_path(relative_path: str) -> str:

@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 DEFAULT_MAX_CHANGES = 10
@@ -29,11 +30,24 @@ class CoderLimits:
 
 
 @dataclass(frozen=True, slots=True)
+class ExpectedFileState:
+    resolved_path: Path
+    exists: bool
+    file_type: str
+    size: int | None = None
+    mtime_ns: int | None = None
+    sha256: str | None = None
+    device: int | None = None
+    inode: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class PatchChange:
     path: str
     operation: str
     reason: str
     patch: str
+    expected_state: ExpectedFileState | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,4 +56,4 @@ class PatchProposal:
     changes: tuple[PatchChange, ...]
     validation_commands: tuple[str, ...] = field(default_factory=tuple)
     risks: tuple[str, ...] = field(default_factory=tuple)
-
+    validation_version: int = 0

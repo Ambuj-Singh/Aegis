@@ -56,6 +56,12 @@ def test_valid_proposal_and_fenced_json(monkeypatch, tmp_path: Path) -> None:
     proposal = run_agent(monkeypatch, tmp_path, valid_proposal(), raw=raw)
     assert proposal.changes[0].path == "app.py"
     assert proposal.validation_commands == ("pytest",)
+    assert proposal.validation_version == 1
+    assert proposal.changes[0].expected_state is not None
+    assert proposal.changes[0].expected_state.sha256 is not None
+    assert proposal.changes[0].expected_state.resolved_path == (
+        tmp_path / "app.py"
+    ).resolve()
     assert (tmp_path / "app.py").read_text() == "old"
 
 
@@ -236,6 +242,7 @@ def test_create_allows_missing_safe_parents_but_rejects_symlink_parent(
     )
     proposal = run_agent(monkeypatch, tmp_path, payload)
     assert proposal.changes[0].path == "new/package/module.py"
+    assert proposal.changes[0].expected_state.exists is False
     assert not (tmp_path / "new").exists()
 
     outside = tmp_path.parent / "outside-coder"

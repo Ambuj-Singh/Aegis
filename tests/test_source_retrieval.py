@@ -212,6 +212,11 @@ def test_proposal_target_policy_reuses_exclusions_and_is_read_only(
     assert retriever.validate_proposal_target(
         "missing/new.py", "create"
     ) == "missing/new.py"
+    normalized, resolved = retriever.resolve_proposal_target(
+        "missing/./new.py", "create"
+    )
+    assert normalized == "missing/new.py"
+    assert resolved == (root / "missing" / "new.py").resolve(strict=False)
     assert not (root / "missing").exists()
 
     with pytest.raises(SourceRetrievalError, match="excluded directory"):

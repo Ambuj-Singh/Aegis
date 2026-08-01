@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, replace
+
+
+HUNK_HEADER = re.compile(
+    r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?"
+)
+NO_NEWLINE_MARKER = r"\ No newline at end of file"
+
+
+class PatchError(RuntimeError):
+    """Raised when untrusted unified-diff data is unsafe or inapplicable."""
+
+
+@dataclass(frozen=True, slots=True)
+class HunkLine:
+    kind: str
+    content: str
+    no_newline: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PatchHunk:
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    lines: tuple[HunkLine, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class UnifiedPatch:
+    old_header: str
+    new_header: str
+    hunks: tuple[PatchHunk, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _TextLine:
+    content: str
+    ending: str
+
+
+def parse_unified_patch(
+    patch: str,
+    target_path: str,
+    operation: str,
+) -> UnifiedPatch:
+    if not isinstance(patch, str) or not patch or "\x00" in patch:
+        raise PatchError("Patch must be non-empty UTF-8 text.")
+    try:
+        patch.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise PatchError("Patch contains invalid Unicode data.") from exc
+
+    lines = patch.splitlines()
+    if len(lines) < 3 or not lines[0].startswith("--- "):
+        raise PatchError("Patch must begin with an old-file header.")
+    if not lines[1].startswith("+++ "):
+        raise PatchError("Patch must contain a matching new-file header.")
+
+    old_header = lines[0][4:].split("\t", 1)[0]
+    new_header = lines[1][4:].split("\t", 1)[0]
+    expected_headers = {
+        "create": ("/dev/null", f"b/{target_path}"),
+        "modify": (f"a/{target_path}", f"b/{target_path}"),
+        "delete": (f"a/{target_path}", "/dev/null"),
+    }
+    try:
+        expected_old, expected_new = expected_headers[operation]
+    except KeyError as exc:
+        raise PatchError(f"Unsupported patch operation: {operation}") from exc
+    if (old_header, new_header) != (expected_old, expected_new):
+        raise PatchError(
+            "Patch headers do not exactly match the declared target and operation."
+        )
+
+    hunks: list[PatchHunk] = []
+    index = 2
+    changed_lines = 0
+    while index < len(lines):
+        header_match = HUNK_HEADER.fullmatch(lines[index])
+        if header_match is None:
+            raise PatchError(
+                f"Unexpected or multi-file patch data at line {index + 1}."
+            )
+        old_start = int(header_match.group(1))
+        old_count = _count(header_match.group(2))
+        new_start = int(header_match.group(3))
+        new_count = _count(header_match.group(4))
+        _validate_start(old_start, old_count, "old")
+        _validate_start(new_start, new_count, "new")
+        index += 1
+        hunk_lines: list[HunkLine] = []
+        while index < len(lines) and not lines[index].startswith("@@ "):
+            line = lines[index]
+            if line == NO_NEWLINE_MARKER:
+                if not hunk_lines or hunk_lines[-1].no_newline:
+                    raise PatchError("Misplaced no-newline marker.")
+                hunk_lines[-1] = replace(hunk_lines[-1], no_newline=True)
+                index += 1
+                continue
+            if line.startswith(("--- ", "+++ ")):
+                raise PatchError("Multi-file patch headers are not allowed.")
+            if not line or line[0] not in {" ", "+", "-"}:
+                raise PatchError(
+                    f"Malformed hunk line at patch line {index + 1}."
+                )
+            kind = line[0]
+            if kind in {"+", "-"}:
+                changed_lines += 1
+            hunk_lines.append(HunkLine(kind, line[1:]))
+            index += 1
+
+        consumed_old = sum(line.kind in {" ", "-"} for line in hunk_lines)
+        produced_new = sum(line.kind in {" ", "+"} for line in hunk_lines)
+        if consumed_old != old_count or produced_new != new_count:
+            raise PatchError("Hunk line counts do not match its header.")
+        if not hunk_lines and (old_count or new_count):
+            raise PatchError("Hunk contains no patch lines.")
+        hunks.append(
+            PatchHunk(
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+                tuple(hunk_lines),
+            )
+        )
+
+    if not hunks:
+        raise PatchError("Patch must contain at least one hunk.")
+    if not changed_lines:
+        raise PatchError("Patch does not contain a proposed change.")
+    return UnifiedPatch(old_header, new_header, tuple(hunks))
+
+
+def apply_unified_patch(
+    patch: str,
+    target_path: str,
+    operation: str,
+    preimage: bytes | None,
+) -> bytes:
+    parsed = parse_unified_patch(patch, target_path, operation)
+    source_bytes = b"" if preimage is None else preimage
+    try:
+        source_text = source_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise PatchError("Patch target is not strict UTF-8 text.") from exc
+    source = _split_text_lines(source_text)
+    newline = _preferred_newline(source)
+    output: list[_TextLine] = []
+    cursor = 0
+
+    for hunk_number, hunk in enumerate(parsed.hunks, start=1):
+        old_position = _position(hunk.old_start, hunk.old_count)
+        new_position = _position(hunk.new_start, hunk.new_count)
+        if old_position < cursor:
+            raise PatchError(f"Patch hunk {hunk_number} overlaps a prior hunk.")
+        if old_position > len(source):
+            raise PatchError(f"Patch hunk {hunk_number} starts beyond the file.")
+        output.extend(source[cursor:old_position])
+        if new_position != len(output):
+            raise PatchError(
+                f"Patch hunk {hunk_number} has ambiguous new-file coordinates."
+            )
+        cursor = old_position
+
+        for patch_line in hunk.lines:
+            if patch_line.kind in {" ", "-"}:
+                if cursor >= len(source):
+                    raise PatchError(
+                        f"Patch hunk {hunk_number} is only partially applicable."
+                    )
+                current = source[cursor]
+                if current.content != patch_line.content:
+                    raise PatchError(
+                        f"Patch hunk {hunk_number} context does not match."
+                    )
+                if patch_line.no_newline != (current.ending == ""):
+                    raise PatchError(
+                        f"Patch hunk {hunk_number} newline state does not match."
+                    )
+                cursor += 1
+                if patch_line.kind == " ":
+                    output.append(current)
+            else:
+                ending = "" if patch_line.no_newline else newline
+                output.append(_TextLine(patch_line.content, ending))
+
+    output.extend(source[cursor:])
+    result = "".join(line.content + line.ending for line in output).encode("utf-8")
+    if result == source_bytes:
+        raise PatchError("Patch produces no content change.")
+    if operation == "delete" and result:
+        raise PatchError("Delete patch must remove all target content.")
+    return result
+
+
+def _count(value: str | None) -> int:
+    return 1 if value is None else int(value)
+
+
+def _validate_start(start: int, count: int, label: str) -> None:
+    if count == 0:
+        if start < 0:
+            raise PatchError(f"Invalid {label}-file hunk start.")
+    elif start < 1:
+        raise PatchError(f"Invalid {label}-file hunk start.")
+
+
+def _position(start: int, count: int) -> int:
+    return start if count == 0 else start - 1
+
+
+def _split_text_lines(text: str) -> list[_TextLine]:
+    result: list[_TextLine] = []
+    for line in text.splitlines(keepends=True):
+        if line.endswith("\r\n"):
+            result.append(_TextLine(line[:-2], "\r\n"))
+        elif line.endswith(("\n", "\r")):
+            result.append(_TextLine(line[:-1], line[-1]))
+        else:
+            result.append(_TextLine(line, ""))
+    return result
+
+
+def _preferred_newline(lines: list[_TextLine]) -> str:
+    counts: dict[str, int] = {}
+    order: list[str] = []
+    for line in lines:
+        if not line.ending:
+            continue
+        if line.ending not in counts:
+            counts[line.ending] = 0
+            order.append(line.ending)
+        counts[line.ending] += 1
+    if not counts:
+        return "\n"
+    return max(order, key=lambda ending: counts[ending])

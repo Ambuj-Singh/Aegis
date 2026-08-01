@@ -28,6 +28,12 @@ CLI code
      -> bounded structured JSON proposal validation
      -> contained target and exact patch-header validation
   -> inert human-readable patch and command display
+  -> optional approval-gated executor (`--apply`)
+     -> strict in-process unified-diff parsing
+     -> complete in-memory result calculation
+     -> stale-state and containment revalidation
+     -> staged per-file atomic replacement
+     -> transaction-style rollback on failure
 
 CLI tools
   -> Tool registry
@@ -54,7 +60,7 @@ secrets, databases, binary/non-UTF-8 files, generated output, dependencies, and
 oversized files. Only relative paths and bounded excerpts enter the source
 wrapper; warnings remain outside model context.
 
-The coder path is proposal-only. Project metadata, source excerpts, and the
+Coder generation is proposal-only. Project metadata, source excerpts, and the
 optional structured planner result use separate untrusted-data boundaries; the
 planner's raw response is never forwarded. Proposed target paths reuse source
 retrieval containment and exclusions. Existing files are required for modify
@@ -63,6 +69,16 @@ are allowed only beneath permitted, non-symlink ancestors and are never
 created. Patch validation checks size and exact old/new headers for the declared
 target but does not apply, deeply parse, or simulate diff contents. Suggested
 validation commands are display-only strings and are never executed.
+
+Execution is never automatic. Without `--apply`, coder output remains a
+read-only proposal. With `--apply`, every change must carry a generation-time
+snapshot and pass another complete preview before default-negative confirmation.
+Targets are checked again after staging and immediately before mutation. All
+create/modify payloads are calculated in memory and staged before replacements;
+deletes follow staging and replacements. Failures restore original bytes, mode,
+and timestamps where supported, remove created files, and clean temporary
+artifacts. This is transactional rollback with atomic replacement per file, not
+simultaneous multi-file filesystem atomicity. Validation commands remain inert.
 
 ## Storage
 
@@ -78,6 +94,6 @@ with `AEGIS_PROJECT_ROOT`.
 ## Planned, not implemented
 
 Discord, browser and Git integrations, vision input, autonomous tool use,
-patch application, additional specialist agents, long-term memory agents, and
-executable skills are future work. Empty package directories are placeholders,
-not working components.
+validation execution, additional specialist agents, long-term memory agents,
+and executable skills are future work. Empty package directories are
+placeholders, not working components.

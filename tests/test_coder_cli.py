@@ -1,11 +1,14 @@
 from pathlib import Path
 import importlib
+from types import SimpleNamespace
 
+import pytest
 from typer.testing import CliRunner
 
 from aegis.agents.coder import PatchChange, PatchProposal
 from aegis.agents.planner import ExecutionPlan, PlanStep
 from aegis.cli import app
+from aegis.execution.models import ExecutionResult, RollbackOutcome
 from aegis.project.context import ProjectContextResult
 from aegis.project.context import ProjectContextError
 from aegis.project.retrieval import SourceRetrievalResult
@@ -60,14 +63,49 @@ class FakeCoder:
         )
 
 
+class FakeExecutor:
+    preview_called = False
+    apply_called = False
+    result = ExecutionResult(
+        "applied",
+        created_files=("new.py",),
+        modified_files=("app.py",),
+        deleted_files=("old.py",),
+    )
+
+    def __init__(self, root, retriever):
+        assert Path(root) == FakeResolver.root
+
+    def preview(self, proposal):
+        self.__class__.preview_called = True
+        return SimpleNamespace(
+            created_files=("new.py",),
+            modified_files=("app.py",),
+            deleted_files=("old.py",),
+        )
+
+    def apply(self, proposal):
+        self.__class__.apply_called = True
+        return self.__class__.result
+
+
 def configure_fakes(monkeypatch, tmp_path: Path) -> None:
     FakeResolver.root = tmp_path
     FakePlanner.called = False
     FakeCoder.received_plan = None
+    FakeExecutor.preview_called = False
+    FakeExecutor.apply_called = False
+    FakeExecutor.result = ExecutionResult(
+        "applied",
+        created_files=("new.py",),
+        modified_files=("app.py",),
+        deleted_files=("old.py",),
+    )
     monkeypatch.setattr(code_module, "ProjectContextResolver", FakeResolver)
     monkeypatch.setattr(code_module, "SourceRetriever", FakeRetriever)
     monkeypatch.setattr(code_module, "PlannerAgent", FakePlanner)
     monkeypatch.setattr(code_module, "CoderAgent", FakeCoder)
+    monkeypatch.setattr(code_module, "PatchExecutor", FakeExecutor)
 
 
 def test_code_command_is_registered() -> None:
@@ -76,6 +114,8 @@ def test_code_command_is_registered() -> None:
     assert "read-only patch proposal" in result.stdout
     assert "--project" in result.stdout
     assert "--no-plan" in result.stdout
+    assert "--apply" in result.stdout
+    assert "--dry-run" in result.stdout
 
 
 def test_default_code_flow_plans_and_prints_read_only_result(
@@ -95,6 +135,8 @@ def test_default_code_flow_plans_and_prints_read_only_result(
         "No files were modified. No commands were executed."
     )
     assert not (tmp_path / "marker").exists()
+    assert not FakeExecutor.preview_called
+    assert not FakeExecutor.apply_called
 
 
 def test_no_plan_skips_planner(monkeypatch, tmp_path: Path) -> None:
@@ -126,3 +168,100 @@ def test_project_error_is_clear_and_nonzero(monkeypatch) -> None:
     )
     assert result.exit_code == 1
     assert "Project context error: missing project" in result.output
+
+
+def test_apply_confirmation_cancellation_is_successful_and_non_mutating(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    result = CliRunner().invoke(
+        app,
+        ["code", "Change app", "--project", str(tmp_path), "--apply"],
+        input="n\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert FakeExecutor.preview_called
+    assert not FakeExecutor.apply_called
+    assert "Application cancelled. No files were modified." in result.output
+    assert not (tmp_path / "marker").exists()
+
+
+def test_dry_run_yes_never_applies(monkeypatch, tmp_path: Path) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    before = set(tmp_path.iterdir())
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--dry-run",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert FakeExecutor.preview_called
+    assert not FakeExecutor.apply_called
+    assert "Dry run complete" in result.output
+    assert set(tmp_path.iterdir()) == before
+
+
+def test_yes_applies_and_keeps_commands_display_only(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert FakeExecutor.preview_called and FakeExecutor.apply_called
+    assert "Created: new.py" in result.output
+    assert "Modified: app.py" in result.output
+    assert "Deleted: old.py" in result.output
+    assert "Suggested validation commands were not executed." in result.output
+    assert not (tmp_path / "marker").exists()
+
+
+def test_failed_apply_reports_rollback_outcome(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    FakeExecutor.result = ExecutionResult(
+        "failed",
+        rollback=RollbackOutcome(True, False, ("restore failed",)),
+        error="injected failure",
+    )
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 1
+    assert "Execution failed: injected failure" in result.output
+    assert "Rollback failed." in result.output
+    assert "Rollback error: restore failed" in result.output
+
+
+@pytest.mark.parametrize("option", ["--dry-run", "--yes"])
+def test_apply_only_options_require_apply(option: str) -> None:
+    result = CliRunner().invoke(
+        app, ["code", "Change app", "--project", ".", option]
+    )
+    assert result.exit_code == 1
+    assert f"{option} requires --apply" in result.output

@@ -25,6 +25,8 @@ aegis plan "Add an API endpoint" --project ./example-project
 aegis plan "Add JWT authentication" --project . --with-source
 aegis code "Add JWT authentication" --project .
 aegis code "Add JWT authentication" --project . --no-plan
+aegis code "Add JWT authentication" --project . --apply
+aegis code "Add JWT authentication" --project . --apply --dry-run
 aegis tools list
 python -m aegis.cli --help
 pytest
@@ -60,6 +62,14 @@ the complete target path are permitted; the command does not create those
 directories. Limits are configurable with the source options plus
 `--max-changes` and `--max-patch-bytes`.
 
+Patch application is opt-in with `--apply`. Aegis validates the complete
+proposal and previews all resulting changes before asking for explicit,
+default-negative confirmation; `--yes` is the non-interactive approval flag.
+`--dry-run` requires `--apply` and performs no writes or temporary-file
+creation. Application uses an in-process unified-diff parser, stale-file hashes,
+contained temporary files, atomic per-file replacement, and transaction-style
+rollback. Suggested validation commands remain display-only and are never run.
+
 ## Implemented
 
 - Streaming chat through Ollama with keyword-based model routing.
@@ -68,6 +78,8 @@ directories. Limits are configurable with the source options plus
 - Optional read-only indexed or direct-path project context for planning.
 - Opt-in bounded source retrieval for project-aware planning.
 - Read-only, validated coder patch proposals with optional planner bypass.
+- Approval-gated patch preview and application with stale-state protection and
+  rollback.
 - Project scanning, summaries, and CLI management of a separate SQLite project
   index.
 - Project-contained file listing, reading, and text search tools.
@@ -77,7 +89,7 @@ directories. Limits are configurable with the source options plus
 - Tools are manual CLI utilities and are not connected to the orchestrator.
 - The terminal tool is not registered because its current allowlist is not a
   sufficient execution sandbox.
-- Patch application and validation-command execution are not implemented.
+- Validation-command execution is not implemented.
 - Vision input, Discord, browser/Git integrations, additional specialist
   agents, memory agents, and skill execution are not implemented.
 
