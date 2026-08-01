@@ -20,6 +20,14 @@ from aegis.project import (
     SourceRetrievalError,
     SourceRetriever,
 )
+from aegis.validation import (
+    DEFAULT_MAX_VALIDATION_OUTPUT_BYTES,
+    DEFAULT_VALIDATION_TIMEOUT_SECONDS,
+    ValidationLimits,
+    ValidationPolicy,
+    ValidationPolicyError,
+    ValidationRunner,
+)
 
 
 def code(
@@ -51,6 +59,30 @@ def code(
         False,
         "--dry-run",
         help="Validate and preview application without any filesystem writes.",
+    ),
+    validate: bool = typer.Option(
+        False,
+        "--validate",
+        help="Run separately approved allowlisted validation after apply.",
+    ),
+    validation_timeout: int = typer.Option(
+        DEFAULT_VALIDATION_TIMEOUT_SECONDS,
+        "--validation-timeout",
+        min=1,
+        max=3_600,
+        help="Timeout in seconds for each validation command.",
+    ),
+    continue_on_validation_failure: bool = typer.Option(
+        False,
+        "--continue-on-validation-failure",
+        help="Continue with later independently allowed validation commands.",
+    ),
+    max_validation_output_bytes: int = typer.Option(
+        DEFAULT_MAX_VALIDATION_OUTPUT_BYTES,
+        "--max-validation-output-bytes",
+        min=1,
+        max=1_000_000,
+        help="Maximum retained bytes for each validation output stream.",
     ),
     max_files: int = typer.Option(
         DEFAULT_MAX_FILES,
@@ -88,6 +120,10 @@ def code(
         _fail("--dry-run requires --apply.")
     if yes and not apply:
         _fail("--yes requires --apply.")
+    if validate and not apply:
+        _fail("--validate requires --apply.")
+    if continue_on_validation_failure and not validate:
+        _fail("--continue-on-validation-failure requires --validate.")
 
     typer.echo()
     typer.echo("Aegis Coder — read-only proposal")
@@ -170,6 +206,10 @@ def code(
             "Dry run complete. No files or directories were modified, and no "
             "commands were executed."
         )
+        if validate:
+            typer.echo(
+                "Validation skipped because dry-run mode did not apply the patch."
+            )
         return
 
     if not yes and not typer.confirm("Apply this proposal?", default=False):
@@ -201,7 +241,61 @@ def code(
             typer.secho(f"Rollback error: {error}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
 
-    _render_execution_result(result)
+    _render_execution_result(result, validation_pending=validate)
+    if not validate:
+        return
+
+    try:
+        validation_limits = ValidationLimits(
+            timeout_seconds=validation_timeout,
+            max_output_bytes=max_validation_output_bytes,
+        )
+        validation_policy = ValidationPolicy(
+            context_result.project_root,
+            limits=validation_limits,
+        )
+    except (ValidationPolicyError, ValueError) as exc:
+        typer.secho(
+            f"Patch applied, but validation policy failed: {exc}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    classifications = validation_policy.classify_all(
+        proposal.validation_commands
+    )
+    _render_validation_classifications(classifications)
+    if not classifications:
+        typer.echo("Validation skipped: no suggested commands were provided.")
+        return
+
+    if not yes and not typer.confirm(
+        "Run the allowed validation commands?",
+        default=False,
+    ):
+        typer.echo(
+            "Patch applied. Validation skipped by user; no validation commands "
+            "were executed."
+        )
+        return
+
+    validation_result = ValidationRunner(
+        validation_policy,
+        limits=validation_limits,
+    ).run(
+        classifications,
+        continue_on_failure=continue_on_validation_failure,
+    )
+    _render_validation_result(validation_result)
+    if validation_result.status == "failed":
+        typer.secho(
+            "Patch remains applied. Validation failed; inspect the reported "
+            "output and roll back manually if needed.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
 
 
 def _render_proposal(
@@ -252,7 +346,7 @@ def _render_execution_preview(preview) -> None:
             typer.echo(f"- {operation}: {path}")
 
 
-def _render_execution_result(result) -> None:
+def _render_execution_result(result, *, validation_pending: bool = False) -> None:
     typer.echo()
     typer.echo("Proposal applied successfully.")
     for label, paths in (
@@ -264,7 +358,52 @@ def _render_execution_result(result) -> None:
             typer.echo(f"- {label}: {path}")
     for warning in result.warnings:
         typer.secho(f"Execution warning: {warning}", fg=typer.colors.YELLOW)
-    typer.echo("Suggested validation commands were not executed.")
+    if validation_pending:
+        typer.echo("Patch applied. Suggested validation commands are pending approval.")
+    else:
+        typer.echo("Suggested validation commands were not executed.")
+
+
+def _render_validation_classifications(classifications) -> None:
+    typer.echo()
+    typer.echo("Validation command classifications:")
+    if not classifications:
+        typer.echo("- No suggested commands")
+        return
+    for classification in classifications:
+        label = "ALLOWED" if classification.allowed else "REJECTED"
+        typer.echo(f"- [{label}] {classification.command}")
+        typer.echo(f"  {classification.reason}")
+        for warning in classification.warnings:
+            typer.secho(f"  Warning: {warning}", fg=typer.colors.YELLOW)
+
+
+def _render_validation_result(result) -> None:
+    typer.echo()
+    typer.echo(f"Validation {result.status}.")
+    for command_result in result.results:
+        typer.echo()
+        typer.echo(f"Command: {command_result.command}")
+        typer.echo(f"Status: {command_result.status}")
+        if command_result.started_at_utc:
+            typer.echo(f"Started UTC: {command_result.started_at_utc}")
+        typer.echo(f"Duration: {command_result.duration_seconds:.3f}s")
+        typer.echo(f"Exit code: {command_result.exit_code}")
+        typer.echo(f"Timed out: {command_result.timed_out}")
+        typer.echo(
+            "Stdout"
+            f"{' (truncated)' if command_result.stdout_truncated else ''}:"
+        )
+        typer.echo(command_result.stdout)
+        typer.echo(
+            "Stderr"
+            f"{' (truncated)' if command_result.stderr_truncated else ''}:"
+        )
+        typer.echo(command_result.stderr)
+        if command_result.message:
+            typer.echo(f"Message: {command_result.message}")
+    for command in result.not_executed:
+        typer.echo(f"Not executed: {command}")
 
 
 def _warn(message: str) -> None:

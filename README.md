@@ -27,6 +27,7 @@ aegis code "Add JWT authentication" --project .
 aegis code "Add JWT authentication" --project . --no-plan
 aegis code "Add JWT authentication" --project . --apply
 aegis code "Add JWT authentication" --project . --apply --dry-run
+aegis code "Add JWT authentication" --project . --apply --validate
 aegis tools list
 python -m aegis.cli --help
 pytest
@@ -68,7 +69,17 @@ default-negative confirmation; `--yes` is the non-interactive approval flag.
 `--dry-run` requires `--apply` and performs no writes or temporary-file
 creation. Application uses an in-process unified-diff parser, stale-file hashes,
 contained temporary files, atomic per-file replacement, and transaction-style
-rollback. Suggested validation commands remain display-only and are never run.
+rollback. Suggested validation commands remain display-only unless `--validate`
+is supplied and the separate validation phase is approved.
+
+Validation remains opt-in after application. Add `--validate` to classify every
+suggested command against a narrow allowlist and request a second confirmation;
+`--yes` approves both application and validation non-interactively. Commands
+run without a shell, with a fixed project-root working directory, no stdin, a
+sanitized environment, bounded output, and a per-command timeout. Rejected
+commands never execute. Validation stops on the first failure unless
+`--continue-on-validation-failure` is supplied. A failed validation does not
+roll back an applied patch.
 
 ## Implemented
 
@@ -80,6 +91,7 @@ rollback. Suggested validation commands remain display-only and are never run.
 - Read-only, validated coder patch proposals with optional planner bypass.
 - Approval-gated patch preview and application with stale-state protection and
   rollback.
+- Separately approved allowlisted validation with timeouts and bounded output.
 - Project scanning, summaries, and CLI management of a separate SQLite project
   index.
 - Project-contained file listing, reading, and text search tools.
@@ -89,7 +101,7 @@ rollback. Suggested validation commands remain display-only and are never run.
 - Tools are manual CLI utilities and are not connected to the orchestrator.
 - The terminal tool is not registered because its current allowlist is not a
   sufficient execution sandbox.
-- Validation-command execution is not implemented.
+- Validation is an initial allowlisted process policy, not an OS sandbox.
 - Vision input, Discord, browser/Git integrations, additional specialist
   agents, memory agents, and skill execution are not implemented.
 

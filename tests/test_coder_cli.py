@@ -12,6 +12,11 @@ from aegis.execution.models import ExecutionResult, RollbackOutcome
 from aegis.project.context import ProjectContextResult
 from aegis.project.context import ProjectContextError
 from aegis.project.retrieval import SourceRetrievalResult
+from aegis.validation import (
+    CommandClassification,
+    ValidationCommandResult,
+    ValidationRunResult,
+)
 
 
 code_module = importlib.import_module("aegis.cli.code")
@@ -45,6 +50,7 @@ class FakePlanner:
 
 class FakeCoder:
     received_plan = None
+    validation_commands = ("touch marker && rm -rf / > output",)
 
     def propose(self, goal: str, **kwargs) -> PatchProposal:
         self.__class__.received_plan = kwargs["plan"]
@@ -58,7 +64,7 @@ class FakeCoder:
                 "Reason",
                 "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new",
             ),),
-            ("touch marker && rm -rf / > output",),
+            self.__class__.validation_commands,
             ("Review",),
         )
 
@@ -89,12 +95,73 @@ class FakeExecutor:
         return self.__class__.result
 
 
+class FakeValidationPolicy:
+    init_called = False
+
+    def __init__(self, root, limits):
+        self.__class__.init_called = True
+
+    def classify_all(self, commands):
+        return tuple(
+            CommandClassification(
+                index,
+                command,
+                ("pytest",),
+                "&&" not in command,
+                (
+                    "Allowed by test policy."
+                    if "&&" not in command
+                    else "Forbidden shell syntax."
+                ),
+            )
+            for index, command in enumerate(commands, start=1)
+        )
+
+
+class FakeValidationRunner:
+    run_called = False
+    result = ValidationRunResult(
+        "passed",
+        (
+            ValidationCommandResult(
+                "pytest",
+                "allowed",
+                "passed",
+                exit_code=0,
+                stdout="ok\n",
+            ),
+        ),
+    )
+
+    def __init__(self, policy, limits):
+        pass
+
+    def run(self, classifications, continue_on_failure=False):
+        self.__class__.run_called = True
+        return self.__class__.result
+
+
 def configure_fakes(monkeypatch, tmp_path: Path) -> None:
     FakeResolver.root = tmp_path
     FakePlanner.called = False
     FakeCoder.received_plan = None
+    FakeCoder.validation_commands = ("touch marker && rm -rf / > output",)
     FakeExecutor.preview_called = False
     FakeExecutor.apply_called = False
+    FakeValidationPolicy.init_called = False
+    FakeValidationRunner.run_called = False
+    FakeValidationRunner.result = ValidationRunResult(
+        "passed",
+        (
+            ValidationCommandResult(
+                "pytest",
+                "allowed",
+                "passed",
+                exit_code=0,
+                stdout="ok\n",
+            ),
+        ),
+    )
     FakeExecutor.result = ExecutionResult(
         "applied",
         created_files=("new.py",),
@@ -106,6 +173,8 @@ def configure_fakes(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(code_module, "PlannerAgent", FakePlanner)
     monkeypatch.setattr(code_module, "CoderAgent", FakeCoder)
     monkeypatch.setattr(code_module, "PatchExecutor", FakeExecutor)
+    monkeypatch.setattr(code_module, "ValidationPolicy", FakeValidationPolicy)
+    monkeypatch.setattr(code_module, "ValidationRunner", FakeValidationRunner)
 
 
 def test_code_command_is_registered() -> None:
@@ -116,6 +185,7 @@ def test_code_command_is_registered() -> None:
     assert "--no-plan" in result.stdout
     assert "--apply" in result.stdout
     assert "--dry-run" in result.stdout
+    assert "--validate" in result.stdout
 
 
 def test_default_code_flow_plans_and_prints_read_only_result(
@@ -137,6 +207,8 @@ def test_default_code_flow_plans_and_prints_read_only_result(
     assert not (tmp_path / "marker").exists()
     assert not FakeExecutor.preview_called
     assert not FakeExecutor.apply_called
+    assert not FakeValidationPolicy.init_called
+    assert not FakeValidationRunner.run_called
 
 
 def test_no_plan_skips_planner(monkeypatch, tmp_path: Path) -> None:
@@ -230,6 +302,7 @@ def test_yes_applies_and_keeps_commands_display_only(
     assert "Deleted: old.py" in result.output
     assert "Suggested validation commands were not executed." in result.output
     assert not (tmp_path / "marker").exists()
+    assert not FakeValidationRunner.run_called
 
 
 def test_failed_apply_reports_rollback_outcome(
@@ -265,3 +338,144 @@ def test_apply_only_options_require_apply(option: str) -> None:
     )
     assert result.exit_code == 1
     assert f"{option} requires --apply" in result.output
+
+
+def test_validate_requires_apply() -> None:
+    result = CliRunner().invoke(
+        app, ["code", "Change app", "--project", ".", "--validate"]
+    )
+    assert result.exit_code == 1
+    assert "--validate requires --apply" in result.output
+
+
+def test_validation_cancellation_occurs_after_apply_and_runs_nothing(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    FakeCoder.validation_commands = ("pytest",)
+    result = CliRunner().invoke(
+        app,
+        ["code", "Change app", "--project", str(tmp_path), "--apply", "--validate"],
+        input="y\nn\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert FakeExecutor.apply_called
+    assert FakeValidationPolicy.init_called
+    assert not FakeValidationRunner.run_called
+    assert "Validation skipped by user" in result.output
+
+
+def test_dry_run_validate_yes_creates_no_runner_or_process(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    before = set(tmp_path.iterdir())
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--dry-run",
+            "--validate",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert not FakeExecutor.apply_called
+    assert not FakeValidationPolicy.init_called
+    assert not FakeValidationRunner.run_called
+    assert set(tmp_path.iterdir()) == before
+    assert "Validation skipped because dry-run" in result.output
+
+
+def test_yes_runs_allowed_validation_after_successful_apply(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    FakeCoder.validation_commands = ("pytest",)
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--validate",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert FakeExecutor.apply_called and FakeValidationRunner.run_called
+    assert "[ALLOWED] pytest" in result.output
+    assert "Validation passed." in result.output
+    assert "Exit code: 0" in result.output
+
+
+def test_validation_failure_leaves_patch_applied_and_exits_nonzero(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    FakeCoder.validation_commands = ("pytest",)
+    FakeValidationRunner.result = ValidationRunResult(
+        "failed",
+        (
+            ValidationCommandResult(
+                "pytest",
+                "allowed",
+                "failed",
+                exit_code=1,
+                stderr="failed\n",
+            ),
+        ),
+    )
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--validate",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 1
+    assert FakeExecutor.apply_called
+    assert "Patch remains applied. Validation failed" in result.output
+
+
+def test_rejected_validation_is_classified_and_never_run_by_cli_fake(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    FakeValidationRunner.result = ValidationRunResult(
+        "failed",
+        (
+            ValidationCommandResult(
+                "touch marker && rm -rf / > output",
+                "rejected",
+                "rejected",
+                message="Forbidden shell syntax.",
+            ),
+        ),
+    )
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--validate",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 1
+    assert "[REJECTED] touch marker && rm -rf / > output" in result.output
+    assert not (tmp_path / "marker").exists()

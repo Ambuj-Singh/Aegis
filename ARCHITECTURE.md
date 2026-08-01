@@ -34,6 +34,11 @@ CLI code
      -> stale-state and containment revalidation
      -> staged per-file atomic replacement
      -> transaction-style rollback on failure
+  -> optional separately approved validation (`--validate`, after apply only)
+     -> complete command classification before confirmation
+     -> executable/wrapper identity capture and immediate revalidation
+     -> shell-free argv execution in a sanitized environment
+     -> bounded output, timeout, and process-group cleanup
 
 CLI tools
   -> Tool registry
@@ -78,7 +83,22 @@ create/modify payloads are calculated in memory and staged before replacements;
 deletes follow staging and replacements. Failures restore original bytes, mode,
 and timestamps where supported, remove created files, and clean temporary
 artifacts. This is transactional rollback with atomic replacement per file, not
-simultaneous multi-file filesystem atomicity. Validation commands remain inert.
+simultaneous multi-file filesystem atomicity. Validation commands remain inert
+unless separately approved after a successful apply.
+
+Validation commands become executable only when `--validate` follows a
+successful apply. The runner parses without a shell, rejects commands outside a
+narrow grammar, fixes the working directory to the project root, supplies no
+stdin, and constructs a minimal environment rather than inheriting user or
+credential variables. Rejected commands never reach process creation. Allowed
+commands execute sequentially with per-stream output bounds and a timeout; on
+POSIX, each command receives a new process group so timeout cleanup includes
+children. Validation failure leaves the applied patch in place and is reported
+as a separate failed phase.
+
+Approved pytest, npm, Make, Gradle, and Maven validation runs execute
+project-controlled code. The allowlist rejects direct network and installation
+commands, but it is not a container, network namespace, or filesystem sandbox.
 
 ## Storage
 
@@ -94,6 +114,6 @@ with `AEGIS_PROJECT_ROOT`.
 ## Planned, not implemented
 
 Discord, browser and Git integrations, vision input, autonomous tool use,
-validation execution, additional specialist agents, long-term memory agents,
-and executable skills are future work. Empty package directories are
-placeholders, not working components.
+reviewer automation, broader sandboxing, additional specialist agents,
+long-term memory agents, and executable skills are future work. Empty package
+directories are placeholders, not working components.
