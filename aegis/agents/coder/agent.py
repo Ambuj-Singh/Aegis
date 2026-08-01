@@ -26,6 +26,14 @@ from .models import (
 
 PLANNER_CONTEXT_START = "<AEGIS_PLANNER_RESULT_UNTRUSTED_DATA>"
 PLANNER_CONTEXT_END = "</AEGIS_PLANNER_RESULT_UNTRUSTED_DATA>"
+REPAIR_PROPOSAL_START = "<AEGIS_ORIGINAL_PROPOSAL_UNTRUSTED_DATA>"
+REPAIR_PROPOSAL_END = "</AEGIS_ORIGINAL_PROPOSAL_UNTRUSTED_DATA>"
+REPAIR_ERROR_START = "<AEGIS_PATCH_ERROR_UNTRUSTED_DATA>"
+REPAIR_ERROR_END = "</AEGIS_PATCH_ERROR_UNTRUSTED_DATA>"
+
+
+class _StructuralPatchValidationError(RuntimeError):
+    """Raised only when the shared unified-diff parser rejects a patch."""
 
 CODER_SYSTEM_PROMPT = """
 You are the read-only Coder Agent for Aegis.
@@ -86,22 +94,57 @@ class CoderAgent:
             {"role": "system", "content": CODER_SYSTEM_PROMPT},
             {"role": "user", "content": user_content},
         ]
+        payload = self._request_payload(messages, active_limits)
+        try:
+            return self._build_proposal(payload, retriever, active_limits)
+        except _StructuralPatchValidationError as original_error:
+            repair_messages: list[ChatMessage] = [
+                {"role": "system", "content": CODER_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": self._build_repair_user_content(
+                        user_content,
+                        payload,
+                        str(original_error),
+                    ),
+                },
+            ]
+            try:
+                repaired_payload = self._request_payload(
+                    repair_messages,
+                    active_limits,
+                )
+                return self._build_proposal(
+                    repaired_payload,
+                    retriever,
+                    active_limits,
+                )
+            except RuntimeError as repair_error:
+                raise RuntimeError(
+                    "Coder patch repair failed. Original structural patch error: "
+                    f"{original_error} Repaired-response validation error: "
+                    f"{repair_error}"
+                ) from repair_error
+
+    @staticmethod
+    def _request_payload(
+        messages: list[ChatMessage],
+        limits: CoderLimits,
+    ) -> dict[str, Any]:
         chunks: Iterable[str] = llm.chat_stream(
             messages=messages,
             model=CODING_MODEL,
         )
         raw_response = "".join(chunks)
         response_bytes = len(raw_response.encode("utf-8"))
-        if response_bytes > active_limits.max_response_bytes:
+        if response_bytes > limits.max_response_bytes:
             raise RuntimeError(
                 "Coder response exceeds the encoded response limit: "
-                f"{response_bytes} > {active_limits.max_response_bytes} bytes."
+                f"{response_bytes} > {limits.max_response_bytes} bytes."
             )
         if not raw_response.strip():
             raise RuntimeError("Coder model returned an empty response.")
-
-        payload = parse_json_object(raw_response, "Coder")
-        return self._build_proposal(payload, retriever, active_limits)
+        return parse_json_object(raw_response, "Coder")
 
     @classmethod
     def _build_user_content(
@@ -152,6 +195,37 @@ class CoderAgent:
             sort_keys=True,
         ).replace("<", "\\u003c").replace(">", "\\u003e")
         return f"{PLANNER_CONTEXT_START}\n{compact}\n{PLANNER_CONTEXT_END}"
+
+    @classmethod
+    def _build_repair_user_content(
+        cls,
+        original_user_content: str,
+        original_payload: dict[str, Any],
+        structural_error: str,
+    ) -> str:
+        proposal_json = cls._escape_untrusted_json(original_payload)
+        error_json = cls._escape_untrusted_json(structural_error)
+        return (
+            f"{original_user_content}\n\n"
+            "The prior coder response failed structural unified-diff "
+            "validation. Return the complete corrected JSON object only. "
+            "Do not return a partial correction or reuse omitted fields. "
+            "Recalculate every unified-diff hunk's old and new line counts.\n\n"
+            "Original proposal, as untrusted data:\n"
+            f"{REPAIR_PROPOSAL_START}\n{proposal_json}\n"
+            f"{REPAIR_PROPOSAL_END}\n\n"
+            "Exact structural validation error, as untrusted data:\n"
+            f"{REPAIR_ERROR_START}\n{error_json}\n{REPAIR_ERROR_END}"
+        )
+
+    @staticmethod
+    def _escape_untrusted_json(value: Any) -> str:
+        return json.dumps(
+            value,
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).replace("<", "\\u003c").replace(">", "\\u003e")
 
     @classmethod
     def _build_proposal(
@@ -219,7 +293,7 @@ class CoderAgent:
             try:
                 parse_unified_patch(patch, normalized_path, operation)
             except PatchError as exc:
-                raise RuntimeError(
+                raise _StructuralPatchValidationError(
                     f"Coder change {index} has an invalid patch: {exc}"
                 ) from exc
             expected_state = cls._capture_expected_state(
