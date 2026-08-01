@@ -10,6 +10,7 @@ from aegis.config import (
 )
 from aegis.core.llm import llm
 from aegis.core.orchestrator import orchestrator
+from aegis.project import ProjectContextError, ProjectContextResolver
 from aegis.tools.registry import tool_registry
 from aegis.version import __version__
 
@@ -234,6 +235,11 @@ def plan(
         ...,
         help="The software-development goal to plan.",
     ),
+    project: str | None = typer.Option(
+        None,
+        "--project",
+        help="Indexed project ID, name, root, or direct directory path.",
+    ),
 ) -> None:
     """Create a structured execution plan without executing it."""
 
@@ -245,8 +251,34 @@ def plan(
     typer.echo()
     typer.echo("Planning...")
 
+    project_context: str | None = None
+    if project is not None:
+        try:
+            context_result = ProjectContextResolver().resolve(project)
+        except ProjectContextError as exc:
+            typer.secho(
+                f"Project context error: {exc}",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
+        project_context = context_result.context
+        for warning in context_result.warnings:
+            typer.secho(
+                f"Project context warning: {warning}",
+                fg=typer.colors.YELLOW,
+                err=True,
+            )
+
     try:
-        execution_plan = planner.create_plan(goal)
+        if project_context is None:
+            execution_plan = planner.create_plan(goal)
+        else:
+            execution_plan = planner.create_plan(
+                goal,
+                project_context=project_context,
+            )
     except Exception as exc:
         typer.secho(
             f"Planner error: {exc}",

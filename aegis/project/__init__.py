@@ -12,9 +12,17 @@ __all__ = [
     'FileInfo',
     'IndexedProjectRecord',
     'ProjectInfo',
+    'ProjectContextError',
+    'ProjectContextResolver',
+    'ProjectContextResult',
     'ProjectIndexer',
     'ProjectIndexRepository',
     'ProjectScanner',
     'format_indexed_project',
     'format_project_summary',
 ]
+from aegis.project.context import (
+    ProjectContextError,
+    ProjectContextResolver,
+    ProjectContextResult,
+)

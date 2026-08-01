@@ -20,6 +20,8 @@ aegis version
 aegis models
 aegis chat
 aegis plan "Describe a safe implementation plan"
+aegis plan "Add an API endpoint" --project 1
+aegis plan "Add an API endpoint" --project ./example-project
 aegis tools list
 python -m aegis.cli --help
 pytest
@@ -37,12 +39,16 @@ aegis project remove 1
 
 `project scan` is read-only. The other project commands use the separate
 project-index database configured by `PROJECT_INDEX_DATABASE_PATH`.
+Planner project context is also read-only: indexed metadata is queried through
+a read-only SQLite connection, direct paths are never indexed, and fresh scans
+include aggregate metadata only—not filenames or source contents.
 
 ## Implemented
 
 - Streaming chat through Ollama with keyword-based model routing.
 - Persistent chat history in a local SQLAlchemy/SQLite database.
 - A planner that parses and validates structured model output.
+- Optional read-only indexed or direct-path project context for planning.
 - Project scanning, summaries, and CLI management of a separate SQLite project
   index.
 - Project-contained file listing, reading, and text search tools.

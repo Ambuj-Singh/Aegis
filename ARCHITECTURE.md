@@ -11,6 +11,9 @@ CLI chat
 
 CLI plan
   -> Planner agent
+     -> optional read-only project-context resolver
+        -> persisted aggregate metadata via SQLite read-only mode
+        -> fresh aggregate ProjectScanner metadata
      -> Ollama provider
 
 CLI tools
@@ -27,6 +30,11 @@ to the project-index database. Index, list, show, and remove construct the
 project repository lazily. The planner does not sit in the chat path. Tools are invoked only by explicit
 CLI commands and are not available to the orchestrator or model. The terminal
 implementation remains in source for future redesign but is not registered.
+
+Planner project context contains only aggregate scanner/index metadata. It is
+wrapped as explicitly untrusted, deterministic JSON. It contains no filenames,
+file contents, environment variables, Git history, or secrets and cannot change
+the planner response schema or validation contract.
 
 ## Storage
 
