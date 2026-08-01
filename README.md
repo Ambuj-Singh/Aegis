@@ -28,6 +28,8 @@ aegis code "Add JWT authentication" --project . --no-plan
 aegis code "Add JWT authentication" --project . --apply
 aegis code "Add JWT authentication" --project . --apply --dry-run
 aegis code "Add JWT authentication" --project . --apply --validate
+aegis code "Add JWT authentication" --project . --review
+aegis code "Add JWT authentication" --project . --apply --validate --review
 aegis tools list
 python -m aegis.cli --help
 pytest
@@ -81,6 +83,15 @@ commands never execute. Validation stops on the first failure unless
 `--continue-on-validation-failure` is supplied. A failed validation does not
 roll back an applied patch.
 
+Review is separately opt-in with `--review`. Without `--apply`, the reviewer
+assesses the validated proposal without writing files or running commands. With
+`--apply`, review occurs only after successful application and after validation
+when validation was requested. The reviewer receives separately delimited,
+bounded, structured evidence and returns a strictly validated verdict and
+findings. A verdict never changes the proposal, executes remediation, rejects an
+application, reruns validation, or triggers rollback. Invalid reviewer output is
+reported as a review failure; an already applied patch remains applied.
+
 ## Implemented
 
 - Streaming chat through Ollama with keyword-based model routing.
@@ -92,6 +103,7 @@ roll back an applied patch.
 - Approval-gated patch preview and application with stale-state protection and
   rollback.
 - Separately approved allowlisted validation with timeouts and bounded output.
+- Opt-in read-only pre-apply and post-apply structured review.
 - Project scanning, summaries, and CLI management of a separate SQLite project
   index.
 - Project-contained file listing, reading, and text search tools.
@@ -102,8 +114,9 @@ roll back an applied patch.
 - The terminal tool is not registered because its current allowlist is not a
   sufficient execution sandbox.
 - Validation is an initial allowlisted process policy, not an OS sandbox.
-- Vision input, Discord, browser/Git integrations, additional specialist
-  agents, memory agents, and skill execution are not implemented.
+- Vision input, Discord, browser/Git integrations, autonomous remediation,
+  additional specialist agents, memory agents, and skill execution are not
+  implemented.
 
 Runtime database files are created only when their corresponding persistence
 features are used. See `ARCHITECTURE.md` for boundaries and storage details.

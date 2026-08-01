@@ -39,6 +39,11 @@ CLI code
      -> executable/wrapper identity capture and immediate revalidation
      -> shell-free argv execution in a sanitized environment
      -> bounded output, timeout, and process-group cleanup
+  -> optional read-only reviewer (`--review`)
+     -> pre-apply validated proposal evidence, or
+     -> post-apply executor and optional validation evidence
+     -> separately delimited deterministic untrusted-data wrappers
+     -> bounded and strictly validated structured review result
 
 CLI tools
   -> Tool registry
@@ -100,6 +105,28 @@ Approved pytest, npm, Make, Gradle, and Maven validation runs execute
 project-controlled code. The allowlist rejects direct network and installation
 commands, but it is not a container, network namespace, or filesystem sandbox.
 
+Review is never automatic. Pre-apply review receives validated planner and coder
+fields plus bounded source context. Post-apply review runs only after successful
+application and, when requested, after validation; source context is refreshed
+read-only at that point. Executor paths and validation classifications/results
+are supplied as structured evidence without absolute executable paths,
+environment variables, expected-state paths, database contents, Git history, or
+unbounded output. Planner raw responses are never forwarded.
+
+Every reviewer evidence class has its own delimiter and deterministic compact
+JSON encoding. Delimiter characters within untrusted source, patches, commands,
+or output are escaped. Validation output receives an additional deterministic
+review-evidence bound with explicit truncation flags, and the exact UTF-8 user
+payload is subject to a complete evidence limit. Reviewer JSON is itself
+untrusted and must pass fixed verdict, severity, category, count, text, path,
+duplicate, and encoded-byte checks.
+
+The reviewer has no executor, validation-runner, subprocess, Git, database, or
+write capability. Its verdict is advisory: it cannot mutate or reject a patch,
+run remediation, revalidate, or trigger rollback. Reviewer failure after apply
+is reported separately and leaves the applied patch and validation result
+unchanged.
+
 ## Storage
 
 - `aegis.db`: SQLAlchemy tables `sessions` and `messages` for chat history.
@@ -114,6 +141,6 @@ with `AEGIS_PROJECT_ROOT`.
 ## Planned, not implemented
 
 Discord, browser and Git integrations, vision input, autonomous tool use,
-reviewer automation, broader sandboxing, additional specialist agents,
-long-term memory agents, and executable skills are future work. Empty package
-directories are placeholders, not working components.
+reviewer-driven remediation, broader sandboxing, additional specialist agents,
+long-term memory agents, and executable skills are future work. Remaining empty
+package directories are placeholders, not working components.

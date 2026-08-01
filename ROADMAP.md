@@ -15,6 +15,7 @@
 - [x] Read-only coder patch proposals with validated target paths and limits
 - [x] Approval-based patch executor with dry run and rollback
 - [x] Separately approved allowlisted validation runner
+- [x] Opt-in read-only reviewer for proposed and applied changes
 - [x] Stabilization test baseline
 
 ## Incomplete or disabled
@@ -30,5 +31,6 @@
 - [ ] Git integration
 - [ ] Browser integration
 - [ ] Tool-enabled orchestration
-- [ ] Researcher, reviewer, security, and memory agents
+- [ ] Researcher, security, and memory agents
+- [ ] Reviewer-driven remediation and follow-up workflows
 - [ ] Skill execution and distillation

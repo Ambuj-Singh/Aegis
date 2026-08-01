@@ -8,6 +8,7 @@ from aegis.agents.coder import (
     PatchProposal,
 )
 from aegis.agents.planner import PlannerAgent
+from aegis.agents.reviewer import ReviewResult, ReviewerAgent
 from aegis.config import CODING_MODEL
 from aegis.execution import ExecutionError, PatchExecutor
 from aegis.project import (
@@ -64,6 +65,11 @@ def code(
         False,
         "--validate",
         help="Run separately approved allowlisted validation after apply.",
+    ),
+    review: bool = typer.Option(
+        False,
+        "--review",
+        help="Request a read-only review of the proposal or applied result.",
     ),
     validation_timeout: int = typer.Option(
         DEFAULT_VALIDATION_TIMEOUT_SECONDS,
@@ -185,6 +191,14 @@ def code(
 
     _render_proposal(proposal, proposal_only=not apply)
     if not apply:
+        if review and not _run_review(
+            goal,
+            execution_plan,
+            proposal,
+            source_result.context,
+            retriever,
+        ):
+            raise typer.Exit(code=1)
         return
 
     typer.echo()
@@ -210,6 +224,20 @@ def code(
             typer.echo(
                 "Validation skipped because dry-run mode did not apply the patch."
             )
+        if review and not _run_review(
+            goal,
+            execution_plan,
+            proposal,
+            source_result.context,
+            retriever,
+            validation_requested=validate,
+            validation_skipped_reason=(
+                "Dry-run mode did not apply the patch."
+                if validate
+                else None
+            ),
+        ):
+            raise typer.Exit(code=1)
         return
 
     if not yes and not typer.confirm("Apply this proposal?", default=False):
@@ -243,8 +271,29 @@ def code(
 
     _render_execution_result(result, validation_pending=validate)
     if not validate:
+        if review:
+            refreshed_source = _refresh_review_source(retriever, goal)
+            if not _run_review(
+                goal,
+                execution_plan,
+                proposal,
+                refreshed_source,
+                retriever,
+                execution_result=result,
+            ):
+                typer.secho(
+                    "Patch remains applied. Review was unavailable; no rollback "
+                    "was performed.",
+                    fg=typer.colors.RED,
+                    err=True,
+                )
+                raise typer.Exit(code=1)
         return
 
+    classifications = ()
+    validation_result = None
+    validation_skipped_reason = None
+    validation_failed = False
     try:
         validation_limits = ValidationLimits(
             timeout_seconds=validation_timeout,
@@ -260,35 +309,67 @@ def code(
             fg=typer.colors.RED,
             err=True,
         )
-        raise typer.Exit(code=1)
+        if not review:
+            raise typer.Exit(code=1)
+        validation_skipped_reason = "Validation policy initialization failed."
+        validation_failed = True
 
-    classifications = validation_policy.classify_all(
-        proposal.validation_commands
-    )
-    _render_validation_classifications(classifications)
-    if not classifications:
-        typer.echo("Validation skipped: no suggested commands were provided.")
-        return
-
-    if not yes and not typer.confirm(
-        "Run the allowed validation commands?",
-        default=False,
-    ):
-        typer.echo(
-            "Patch applied. Validation skipped by user; no validation commands "
-            "were executed."
+    if not validation_failed:
+        classifications = validation_policy.classify_all(
+            proposal.validation_commands
         )
-        return
+        _render_validation_classifications(classifications)
+        if not classifications:
+            validation_skipped_reason = "No suggested commands were provided."
+            typer.echo("Validation skipped: no suggested commands were provided.")
+            if not review:
+                return
+        elif not yes and not typer.confirm(
+            "Run the allowed validation commands?",
+            default=False,
+        ):
+            validation_skipped_reason = "Validation was skipped by the user."
+            typer.echo(
+                "Patch applied. Validation skipped by user; no validation commands "
+                "were executed."
+            )
+            if not review:
+                return
+        else:
+            validation_result = ValidationRunner(
+                validation_policy,
+                limits=validation_limits,
+            ).run(
+                classifications,
+                continue_on_failure=continue_on_validation_failure,
+            )
+            _render_validation_result(validation_result)
+            validation_failed = validation_result.status == "failed"
 
-    validation_result = ValidationRunner(
-        validation_policy,
-        limits=validation_limits,
-    ).run(
-        classifications,
-        continue_on_failure=continue_on_validation_failure,
-    )
-    _render_validation_result(validation_result)
-    if validation_result.status == "failed":
+    if review:
+        refreshed_source = _refresh_review_source(retriever, goal)
+        review_succeeded = _run_review(
+            goal,
+            execution_plan,
+            proposal,
+            refreshed_source,
+            retriever,
+            execution_result=result,
+            validation_requested=True,
+            validation_classifications=classifications,
+            validation_result=validation_result,
+            validation_skipped_reason=validation_skipped_reason,
+        )
+        if not review_succeeded:
+            typer.secho(
+                "Patch remains applied. Review was unavailable; no rollback was "
+                "performed.",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
+    if validation_failed:
         typer.secho(
             "Patch remains applied. Validation failed; inspect the reported "
             "output and roll back manually if needed.",
@@ -296,6 +377,104 @@ def code(
             err=True,
         )
         raise typer.Exit(code=1)
+
+
+def _refresh_review_source(retriever: SourceRetriever, goal: str) -> str:
+    try:
+        result = retriever.retrieve(goal)
+    except SourceRetrievalError as exc:
+        typer.secho(
+            f"Patch applied, but review source refresh failed: {exc}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        typer.secho(
+            "Patch remains applied. Review was unavailable; no rollback was "
+            "performed.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+    for warning in result.warnings:
+        _warn(f"Review source refresh warning: {warning}")
+    return result.context
+
+
+def _run_review(
+    goal,
+    plan,
+    proposal,
+    source_context,
+    retriever,
+    *,
+    execution_result=None,
+    validation_requested=False,
+    validation_classifications=(),
+    validation_result=None,
+    validation_skipped_reason=None,
+) -> bool:
+    try:
+        result = ReviewerAgent().review(
+            goal,
+            plan=plan,
+            proposal=proposal,
+            source_context=source_context,
+            retriever=retriever,
+            execution_result=execution_result,
+            validation_requested=validation_requested,
+            validation_classifications=validation_classifications,
+            validation_result=validation_result,
+            validation_skipped_reason=validation_skipped_reason,
+        )
+    except (RuntimeError, ValueError) as exc:
+        typer.secho(
+            f"Review unavailable: {exc}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        return False
+    _render_review(result)
+    return True
+
+
+def _render_review(result: ReviewResult) -> None:
+    typer.echo()
+    typer.echo("Read-only review:")
+    typer.echo(f"Verdict: {result.verdict}")
+    typer.echo(f"Summary: {result.summary}")
+
+    typer.echo("Findings:")
+    if not result.findings:
+        typer.echo("- None")
+    severity_order = ("critical", "high", "medium", "low", "info")
+    for severity in severity_order:
+        grouped = tuple(
+            finding for finding in result.findings
+            if finding.severity == severity
+        )
+        if not grouped:
+            continue
+        typer.echo(f"{severity.upper()}:")
+        for finding in grouped:
+            location = f" ({finding.path})" if finding.path else ""
+            typer.echo(f"- [{finding.category}] {finding.title}{location}")
+            typer.echo(f"  Details: {finding.details}")
+            typer.echo(f"  Recommendation: {finding.recommendation}")
+
+    typer.echo("Missing tests:")
+    if result.missing_tests:
+        for item in result.missing_tests:
+            typer.echo(f"- {item}")
+    else:
+        typer.echo("- None")
+
+    typer.echo("Residual risks:")
+    if result.residual_risks:
+        for item in result.residual_risks:
+            typer.echo(f"- {item}")
+    else:
+        typer.echo("- None")
+    typer.echo("Reviewer made no changes and executed no commands.")
 
 
 def _render_proposal(

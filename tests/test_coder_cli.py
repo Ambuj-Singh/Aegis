@@ -7,6 +7,7 @@ from typer.testing import CliRunner
 
 from aegis.agents.coder import PatchChange, PatchProposal
 from aegis.agents.planner import ExecutionPlan, PlanStep
+from aegis.agents.reviewer import ReviewFinding, ReviewResult
 from aegis.cli import app
 from aegis.execution.models import ExecutionResult, RollbackOutcome
 from aegis.project.context import ProjectContextResult
@@ -20,6 +21,7 @@ from aegis.validation import (
 
 
 code_module = importlib.import_module("aegis.cli.code")
+EVENTS = []
 
 
 class FakeResolver:
@@ -30,10 +32,13 @@ class FakeResolver:
 
 
 class FakeRetriever:
+    retrieve_calls = 0
+
     def __init__(self, root, limits):
         assert Path(root) == FakeResolver.root
 
     def retrieve(self, goal: str) -> SourceRetrievalResult:
+        self.__class__.retrieve_calls += 1
         return SourceRetrievalResult("<SOURCE>code</SOURCE>", (), ("bounded",))
 
 
@@ -92,6 +97,7 @@ class FakeExecutor:
 
     def apply(self, proposal):
         self.__class__.apply_called = True
+        EVENTS.append("apply")
         return self.__class__.result
 
 
@@ -138,11 +144,44 @@ class FakeValidationRunner:
 
     def run(self, classifications, continue_on_failure=False):
         self.__class__.run_called = True
+        EVENTS.append("validation")
+        return self.__class__.result
+
+
+class FakeReviewer:
+    called = False
+    error = None
+    received = None
+    result = ReviewResult(
+        "approve",
+        "Looks safe.",
+        (
+            ReviewFinding(
+                "low",
+                "testing",
+                "app.py",
+                "Add coverage",
+                "A focused test is absent.",
+                "Add a focused test.",
+            ),
+        ),
+        ("Test the change.",),
+        ("Integration behavior remains.",),
+    )
+
+    def review(self, goal, **kwargs):
+        self.__class__.called = True
+        self.__class__.received = kwargs
+        EVENTS.append("review")
+        if self.__class__.error is not None:
+            raise self.__class__.error
         return self.__class__.result
 
 
 def configure_fakes(monkeypatch, tmp_path: Path) -> None:
+    EVENTS.clear()
     FakeResolver.root = tmp_path
+    FakeRetriever.retrieve_calls = 0
     FakePlanner.called = False
     FakeCoder.received_plan = None
     FakeCoder.validation_commands = ("touch marker && rm -rf / > output",)
@@ -168,6 +207,25 @@ def configure_fakes(monkeypatch, tmp_path: Path) -> None:
         modified_files=("app.py",),
         deleted_files=("old.py",),
     )
+    FakeReviewer.called = False
+    FakeReviewer.error = None
+    FakeReviewer.received = None
+    FakeReviewer.result = ReviewResult(
+        "approve",
+        "Looks safe.",
+        (
+            ReviewFinding(
+                "low",
+                "testing",
+                "app.py",
+                "Add coverage",
+                "A focused test is absent.",
+                "Add a focused test.",
+            ),
+        ),
+        ("Test the change.",),
+        ("Integration behavior remains.",),
+    )
     monkeypatch.setattr(code_module, "ProjectContextResolver", FakeResolver)
     monkeypatch.setattr(code_module, "SourceRetriever", FakeRetriever)
     monkeypatch.setattr(code_module, "PlannerAgent", FakePlanner)
@@ -175,6 +233,7 @@ def configure_fakes(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(code_module, "PatchExecutor", FakeExecutor)
     monkeypatch.setattr(code_module, "ValidationPolicy", FakeValidationPolicy)
     monkeypatch.setattr(code_module, "ValidationRunner", FakeValidationRunner)
+    monkeypatch.setattr(code_module, "ReviewerAgent", FakeReviewer)
 
 
 def test_code_command_is_registered() -> None:
@@ -186,6 +245,7 @@ def test_code_command_is_registered() -> None:
     assert "--apply" in result.stdout
     assert "--dry-run" in result.stdout
     assert "--validate" in result.stdout
+    assert "--review" in result.stdout
 
 
 def test_default_code_flow_plans_and_prints_read_only_result(
@@ -209,6 +269,7 @@ def test_default_code_flow_plans_and_prints_read_only_result(
     assert not FakeExecutor.apply_called
     assert not FakeValidationPolicy.init_called
     assert not FakeValidationRunner.run_called
+    assert not FakeReviewer.called
 
 
 def test_no_plan_skips_planner(monkeypatch, tmp_path: Path) -> None:
@@ -329,6 +390,33 @@ def test_failed_apply_reports_rollback_outcome(
     assert "Execution failed: injected failure" in result.output
     assert "Rollback failed." in result.output
     assert "Rollback error: restore failed" in result.output
+
+
+def test_failed_apply_never_runs_requested_post_apply_review(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    FakeExecutor.result = ExecutionResult(
+        "failed",
+        rollback=RollbackOutcome(True, True),
+        error="injected failure",
+    )
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--review",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 1
+    assert FakeExecutor.apply_called
+    assert not FakeReviewer.called
+    assert FakeRetriever.retrieve_calls == 1
 
 
 @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
@@ -479,3 +567,269 @@ def test_rejected_validation_is_classified_and_never_run_by_cli_fake(
     assert result.exit_code == 1
     assert "[REJECTED] touch marker && rm -rf / > output" in result.output
     assert not (tmp_path / "marker").exists()
+
+
+def test_pre_apply_review_is_read_only_and_receives_proposal_state(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    before = set(tmp_path.iterdir())
+    result = CliRunner().invoke(
+        app,
+        ["code", "Change app", "--project", str(tmp_path), "--review"],
+    )
+    assert result.exit_code == 0, result.output
+    assert FakeReviewer.called
+    assert FakeReviewer.received["execution_result"] is None
+    assert FakeReviewer.received["validation_result"] is None
+    assert not FakeExecutor.preview_called
+    assert not FakeExecutor.apply_called
+    assert not FakeValidationRunner.run_called
+    assert set(tmp_path.iterdir()) == before
+    assert "Verdict: approve" in result.output
+    assert result.output.rstrip().endswith(
+        "Reviewer made no changes and executed no commands."
+    )
+
+
+def test_apply_dry_run_review_uses_proposal_state_and_runs_nothing(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    before = set(tmp_path.iterdir())
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--dry-run",
+            "--validate",
+            "--review",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert FakeExecutor.preview_called
+    assert not FakeExecutor.apply_called
+    assert not FakeValidationPolicy.init_called
+    assert not FakeValidationRunner.run_called
+    assert FakeReviewer.called
+    assert FakeReviewer.received["execution_result"] is None
+    assert FakeReviewer.received["validation_requested"] is True
+    assert "Dry-run mode" in FakeReviewer.received["validation_skipped_reason"]
+    assert set(tmp_path.iterdir()) == before
+
+
+def test_post_apply_review_runs_after_apply_and_refreshes_source(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--review",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert EVENTS == ["apply", "review"]
+    assert FakeRetriever.retrieve_calls == 2
+    assert FakeReviewer.received["execution_result"].status == "applied"
+
+
+def test_post_apply_review_runs_after_validation_success(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    FakeCoder.validation_commands = ("pytest",)
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--validate",
+            "--review",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert EVENTS == ["apply", "validation", "review"]
+    assert FakeReviewer.received["validation_result"].status == "passed"
+    assert "Validation passed." in result.output
+    assert "Verdict: approve" in result.output
+
+
+def test_post_apply_review_runs_after_validation_is_cancelled(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    FakeCoder.validation_commands = ("pytest",)
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--validate",
+            "--review",
+        ],
+        input="y\nn\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert EVENTS == ["apply", "review"]
+    assert not FakeValidationRunner.run_called
+    assert FakeReviewer.received["validation_result"] is None
+    assert "skipped by the user" in (
+        FakeReviewer.received["validation_skipped_reason"]
+    )
+
+
+def test_post_apply_review_runs_after_validation_failure_and_exit_stays_failed(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    FakeCoder.validation_commands = ("pytest",)
+    FakeValidationRunner.result = ValidationRunResult(
+        "failed",
+        (
+            ValidationCommandResult(
+                "pytest",
+                "allowed",
+                "failed",
+                exit_code=1,
+                stderr="failed\n",
+            ),
+        ),
+    )
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--validate",
+            "--review",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 1
+    assert EVENTS == ["apply", "validation", "review"]
+    assert FakeReviewer.received["validation_result"].status == "failed"
+    assert "Validation failed." in result.output
+    assert "Verdict: approve" in result.output
+    assert "Patch remains applied" in result.output
+
+
+def test_reviewer_failure_after_apply_does_not_rollback_or_hide_results(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    FakeReviewer.error = RuntimeError("invalid reviewer JSON")
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--review",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 1
+    assert FakeExecutor.apply_called
+    assert "Proposal applied successfully." in result.output
+    assert "Review unavailable: invalid reviewer JSON" in result.output
+    assert "no rollback was performed" in result.output
+
+
+def test_reviewer_failure_preserves_rendered_validation_failure(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    FakeCoder.validation_commands = ("pytest",)
+    FakeValidationRunner.result = ValidationRunResult(
+        "failed",
+        (
+            ValidationCommandResult(
+                "pytest",
+                "allowed",
+                "failed",
+                exit_code=2,
+                stderr="validation evidence\n",
+            ),
+        ),
+    )
+    FakeReviewer.error = RuntimeError("malformed review")
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--validate",
+            "--review",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 1
+    assert EVENTS == ["apply", "validation", "review"]
+    assert "Validation failed." in result.output
+    assert "validation evidence" in result.output
+    assert "Proposal applied successfully." in result.output
+    assert "Review unavailable: malformed review" in result.output
+    assert "no rollback was performed" in result.output
+
+
+@pytest.mark.parametrize("verdict", ["request_changes", "unable_to_review"])
+def test_valid_adverse_verdict_does_not_change_success_exit(
+    monkeypatch, tmp_path: Path, verdict: str
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    FakeReviewer.result = ReviewResult(verdict, "Review complete.", ())
+    result = CliRunner().invoke(
+        app,
+        ["code", "Change app", "--project", str(tmp_path), "--review"],
+    )
+    assert result.exit_code == 0, result.output
+    assert f"Verdict: {verdict}" in result.output
+
+
+def test_review_is_opt_in_for_apply_and_validation_paths(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configure_fakes(monkeypatch, tmp_path)
+    FakeCoder.validation_commands = ("pytest",)
+    result = CliRunner().invoke(
+        app,
+        [
+            "code",
+            "Change app",
+            "--project",
+            str(tmp_path),
+            "--apply",
+            "--validate",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert EVENTS == ["apply", "validation"]
+    assert not FakeReviewer.called
