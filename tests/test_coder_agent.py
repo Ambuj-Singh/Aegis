@@ -79,12 +79,53 @@ def test_valid_operation_proposals(
         "modify": "--- a/app.py\n+++ b/app.py",
         "delete": "--- a/app.py\n+++ /dev/null",
     }[operation]
-    payload["changes"][0]["patch"] = f"{headers}\n@@ -1 +1 @@\n-old\n+new"
+    hunks = {
+        "create": "@@ -0,0 +1 @@\n+new",
+        "modify": "@@ -1 +1 @@\n-old\n+new",
+        "delete": "@@ -1 +0,0 @@\n-old",
+    }
+    payload["changes"][0]["patch"] = f"{headers}\n{hunks[operation]}"
     proposal = run_agent(monkeypatch, tmp_path, payload)
     assert proposal.changes[0].operation == operation
     assert not (tmp_path / "new.py").exists()
     if operation != "create":
         assert (tmp_path / "app.py").read_text() == "old"
+
+
+def test_malformed_calculator_hunk_counts_are_rejected_before_snapshot(
+    monkeypatch, tmp_path: Path
+) -> None:
+    calculator = tmp_path / "calculator.py"
+    calculator.write_text(
+        "def add(left: int, right: int) -> int:\n"
+        "    return left + right\n"
+        " \n"
+    )
+    payload = valid_proposal("calculator.py")
+    payload["changes"][0]["patch"] = (
+        "--- a/calculator.py\n"
+        "+++ b/calculator.py\n"
+        "@@ -1,3 +1,6 @@\n"
+        " def add(left: int, right: int) -> int:\n"
+        "     return left + right\n"
+        "- \n"
+        "+def subtract(left: int, right: int) -> int:\n"
+        "+    return left - right"
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            "Coder change 1 has an invalid patch: "
+            "Hunk line counts do not match its header"
+        ),
+    ):
+        run_agent(monkeypatch, tmp_path, payload)
+    assert calculator.read_text() == (
+        "def add(left: int, right: int) -> int:\n"
+        "    return left + right\n"
+        " \n"
+    )
 
 
 @pytest.mark.parametrize(
@@ -210,7 +251,7 @@ def test_patch_headers_cannot_reference_another_or_excluded_path(
     payload["changes"][0]["patch"] = (
         f"--- a/{header_path}\n+++ b/{header_path}\n@@ -1 +1 @@\n-old\n+new"
     )
-    with pytest.raises(RuntimeError, match="headers must reference only"):
+    with pytest.raises(RuntimeError, match="headers do not exactly match"):
         run_agent(monkeypatch, tmp_path, payload)
 
 

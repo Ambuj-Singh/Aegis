@@ -78,6 +78,27 @@ def test_overlapping_and_ambiguous_hunks_are_rejected() -> None:
         apply_unified_patch(ambiguous, "app.py", "modify", b"one\n")
 
 
+@pytest.mark.parametrize(
+    "patch",
+    [
+        (
+            "--- a/app.py\n+++ b/app.py\n"
+            "@@ -1,2 +1,2 @@\n-one\n+ONE\n two\n"
+            "@@ -2 +2 @@\n-two\n+TWO"
+        ),
+        (
+            "--- a/app.py\n+++ b/app.py\n"
+            "@@ -3 +3 @@\n-three\n+THREE\n"
+            "@@ -1 +1 @@\n-one\n+ONE"
+        ),
+    ],
+    ids=["overlapping", "out-of-order"],
+)
+def test_parser_rejects_overlapping_and_out_of_order_hunks(patch: str) -> None:
+    with pytest.raises(PatchError, match="overlaps or is out of order"):
+        parse_unified_patch(patch, "app.py", "modify")
+
+
 def test_newline_style_and_missing_final_newline_are_preserved() -> None:
     crlf_patch = (
         "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,3 @@\n one\n+middle\n two"

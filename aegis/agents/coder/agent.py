@@ -12,6 +12,7 @@ from aegis.agents.planner import ExecutionPlan
 from aegis.config import CODING_MODEL
 from aegis.core.json_response import parse_json_object
 from aegis.core.llm import llm
+from aegis.execution.patch import PatchError, parse_unified_patch
 from aegis.project.retrieval import SourceRetrievalError, SourceRetriever
 from aegis.providers.base import ChatMessage
 
@@ -215,7 +216,12 @@ class CoderAgent:
                     f"Coder change {index} patch exceeds the encoded patch limit: "
                     f"{patch_bytes} > {limits.max_patch_bytes} bytes."
                 )
-            cls._validate_patch_headers(patch, normalized_path, operation, index)
+            try:
+                parse_unified_patch(patch, normalized_path, operation)
+            except PatchError as exc:
+                raise RuntimeError(
+                    f"Coder change {index} has an invalid patch: {exc}"
+                ) from exc
             expected_state = cls._capture_expected_state(
                 resolved_path,
                 operation,
@@ -345,31 +351,3 @@ class CoderAgent:
         return tuple(
             cls._required_string(item, f"{field} item") for item in value
         )
-
-    @staticmethod
-    def _validate_patch_headers(
-        patch: str,
-        path: str,
-        operation: str,
-        index: int,
-    ) -> None:
-        old_headers = [
-            line[4:].split("\t", 1)[0]
-            for line in patch.splitlines()
-            if line.startswith("--- ")
-        ]
-        new_headers = [
-            line[4:].split("\t", 1)[0]
-            for line in patch.splitlines()
-            if line.startswith("+++ ")
-        ]
-        expected = {
-            "create": (["/dev/null"], [f"b/{path}"]),
-            "modify": ([f"a/{path}"], [f"b/{path}"]),
-            "delete": ([f"a/{path}"], ["/dev/null"]),
-        }[operation]
-        if old_headers != expected[0] or new_headers != expected[1]:
-            raise RuntimeError(
-                f"Coder change {index} patch headers must reference only "
-                f"its declared target: {path}"
-            )

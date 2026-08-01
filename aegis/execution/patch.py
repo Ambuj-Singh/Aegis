@@ -120,15 +120,16 @@ def parse_unified_patch(
             raise PatchError("Hunk line counts do not match its header.")
         if not hunk_lines and (old_count or new_count):
             raise PatchError("Hunk contains no patch lines.")
-        hunks.append(
-            PatchHunk(
-                old_start,
-                old_count,
-                new_start,
-                new_count,
-                tuple(hunk_lines),
-            )
+        hunk = PatchHunk(
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            tuple(hunk_lines),
         )
+        if hunks:
+            _validate_hunk_order(hunks[-1], hunk, len(hunks) + 1)
+        hunks.append(hunk)
 
     if not hunks:
         raise PatchError("Patch must contain at least one hunk.")
@@ -209,6 +210,28 @@ def _validate_start(start: int, count: int, label: str) -> None:
             raise PatchError(f"Invalid {label}-file hunk start.")
     elif start < 1:
         raise PatchError(f"Invalid {label}-file hunk start.")
+
+
+def _validate_hunk_order(
+    previous: PatchHunk,
+    current: PatchHunk,
+    hunk_number: int,
+) -> None:
+    previous_old_end = _position(previous.old_start, previous.old_count) + (
+        previous.old_count
+    )
+    previous_new_end = _position(previous.new_start, previous.new_count) + (
+        previous.new_count
+    )
+    current_old_start = _position(current.old_start, current.old_count)
+    current_new_start = _position(current.new_start, current.new_count)
+    if (
+        current_old_start < previous_old_end
+        or current_new_start < previous_new_end
+    ):
+        raise PatchError(
+            f"Patch hunk {hunk_number} overlaps or is out of order."
+        )
 
 
 def _position(start: int, count: int) -> int:
