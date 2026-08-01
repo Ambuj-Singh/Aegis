@@ -1,0 +1,61 @@
+import typer
+
+from aegis.version import __version__
+from aegis.config import DEFAULT_MODEL
+from aegis.core.llm import llm
+
+app = typer.Typer()
+
+
+@app.command()
+def version():
+    typer.echo(__version__)
+
+
+@app.command()
+def chat():
+
+    typer.echo("")
+    typer.echo(f"🛡️  Aegis v{__version__}")
+    typer.echo("")
+    typer.echo(f"Model : {DEFAULT_MODEL}")
+    typer.echo("Provider : Ollama")
+    typer.echo("")
+    typer.echo("Type 'exit' to quit.")
+    typer.echo("")
+
+    while True:
+
+        try:
+            prompt = input("You > ").strip()
+
+        except (EOFError, KeyboardInterrupt):
+
+            typer.echo("\nGoodbye.")
+            break
+
+        if not prompt:
+            continue
+
+        if prompt.lower() in ("exit", "quit"):
+
+            typer.echo("Goodbye.")
+            break
+
+        typer.echo("")
+        typer.echo("Thinking...\n")
+
+        try:
+
+            answer = llm.generate(prompt)
+
+            typer.echo(answer)
+
+        except Exception as e:
+
+            typer.secho(
+                f"Provider Error: {e}",
+                fg="red"
+            )
+
+        typer.echo("")

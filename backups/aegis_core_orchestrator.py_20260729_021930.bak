@@ -1,0 +1,69 @@
+from aegis.core.session import SessionManager
+from aegis.core.llm import llm
+
+
+SYSTEM_PROMPT = """
+You are Aegis.
+
+A local-first AI operating system.
+
+You are an expert software engineer.
+
+Remember everything said during this session.
+
+Be concise.
+
+Be accurate.
+
+Never invent facts.
+""".strip()
+
+
+class Orchestrator:
+
+    def __init__(self):
+
+        self.session = SessionManager()
+
+    def chat(self, prompt: str):
+
+        history = [
+
+            {
+
+                "role": "system",
+
+                "content": SYSTEM_PROMPT
+
+            }
+
+        ]
+
+        history.extend(
+
+            self.session.history()
+
+        )
+
+        history.append(
+
+            {
+
+                "role": "user",
+
+                "content": prompt
+
+            }
+
+        )
+
+        answer = llm.chat(history)
+
+        self.session.save("user", prompt)
+
+        self.session.save("assistant", answer)
+
+        return answer
+
+
+orchestrator = Orchestrator()

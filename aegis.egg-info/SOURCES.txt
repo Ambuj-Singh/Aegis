@@ -1,0 +1,13 @@
+LICENSE
+README.md
+pyproject.toml
+aegis/__init__.py
+aegis/config.py
+aegis/main.py
+aegis/version.py
+aegis.egg-info/PKG-INFO
+aegis.egg-info/SOURCES.txt
+aegis.egg-info/dependency_links.txt
+aegis.egg-info/entry_points.txt
+aegis.egg-info/requires.txt
+aegis.egg-info/top_level.txt

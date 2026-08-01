@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aegis"
+version = "0.1.0"
+description = "Personal Local AI Assistant"
+requires-python = ">=3.13"
+
+dependencies = [
+    "typer",
+    "rich",
+    "httpx",
+    "aiohttp",
+    "pydantic",
+    "python-dotenv",
+    "orjson",
+    "sqlalchemy",
+    "aiosqlite",
+    "GitPython",
+    "watchdog",
+    "psutil",
+    "discord.py",
+    "playwright"
+]
+
+[project.scripts]
+aegis = "aegis.cli:app"
+
+[tool.setuptools]
+packages = ["aegis"]

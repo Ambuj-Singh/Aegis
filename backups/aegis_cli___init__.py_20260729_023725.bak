@@ -1,0 +1,113 @@
+import typer
+
+from aegis.config import (
+    CODING_MODEL,
+    FAST_MODEL,
+    VISION_MODEL,
+)
+from aegis.core.llm import llm
+from aegis.core.orchestrator import orchestrator
+from aegis.version import __version__
+
+app = typer.Typer(
+    help="Aegis Personal AI Assistant",
+    no_args_is_help=True,
+)
+
+
+@app.command()
+def version() -> None:
+    """Show the installed Aegis version."""
+    typer.echo(__version__)
+
+
+@app.command()
+def models() -> None:
+    """Show configured and installed Ollama models."""
+
+    configured = {
+        "Fast": FAST_MODEL,
+        "Coding": CODING_MODEL,
+        "Vision": VISION_MODEL,
+    }
+
+    try:
+        installed = llm.installed_models()
+    except Exception as exc:
+        typer.secho(
+            f"Ollama error: {exc}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    typer.echo()
+
+    for purpose, model in configured.items():
+        mark = "✓" if model in installed else "✗"
+        typer.echo(f"{mark} {purpose:<7} {model}")
+
+    typer.echo()
+
+
+@app.command()
+def chat() -> None:
+    """Start an interactive conversation with Aegis."""
+
+    typer.echo()
+    typer.echo(f"🛡️  Aegis v{__version__}")
+    typer.echo()
+    typer.echo(f"Fast model   : {FAST_MODEL}")
+    typer.echo(f"Coding model : {CODING_MODEL}")
+    typer.echo(f"Vision model : {VISION_MODEL}")
+    typer.echo("Storage      : SQLite")
+    typer.echo()
+    typer.echo("Type exit to quit.")
+    typer.echo()
+
+    while True:
+        try:
+            prompt = input("You > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            typer.echo("\nGoodbye.")
+            break
+
+        if not prompt:
+            continue
+
+        if prompt.lower() in {
+            "exit",
+            "quit",
+            "/exit",
+            "/quit",
+        }:
+            typer.echo("Goodbye.")
+            break
+
+        selected_model = llm.choose_model(prompt)
+
+        typer.echo()
+        typer.echo(f"Aegis [{selected_model}] > ", nl=False)
+
+        try:
+            for chunk in orchestrator.chat_stream(prompt):
+                typer.echo(chunk, nl=False)
+        except Exception as exc:
+            typer.echo()
+            typer.secho(
+                f"Provider error: {exc}",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            typer.echo()
+            continue
+
+        typer.echo()
+
+        if orchestrator.last_elapsed_seconds is not None:
+            typer.echo(
+                f"[Completed in "
+                f"{orchestrator.last_elapsed_seconds:.1f}s]"
+            )
+
+        typer.echo()

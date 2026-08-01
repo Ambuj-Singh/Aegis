@@ -1,0 +1,61 @@
+from aegis.database.database import *
+
+class SessionManager:
+
+    def __init__(self):
+
+        self.db = SessionLocal()
+
+    def latest(self):
+
+        session = (
+            self.db.query(ChatSession)
+            .order_by(ChatSession.id.desc())
+            .first()
+        )
+
+        if session:
+
+            return session
+
+        session = ChatSession()
+
+        self.db.add(session)
+
+        self.db.commit()
+
+        return session
+
+    def save(self, session, role, content):
+
+        self.db.add(
+            ChatMessage(
+                session_id=session.id,
+                role=role,
+                content=content
+            )
+        )
+
+        self.db.commit()
+
+    def load(self, session):
+
+        rows = (
+            self.db.query(ChatMessage)
+            .filter(ChatMessage.session_id == session.id)
+            .order_by(ChatMessage.id)
+            .all()
+        )
+
+        history = []
+
+        for r in rows:
+
+            history.append(
+                {
+                    "role": r.role,
+                    "content": r.content
+                }
+            )
+
+        return history

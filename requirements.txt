@@ -1,0 +1,14 @@
+typer
+rich
+httpx
+aiohttp
+pydantic
+python-dotenv
+orjson
+sqlalchemy
+aiosqlite
+GitPython
+watchdog
+psutil
+discord.py
+playwright

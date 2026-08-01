@@ -1,0 +1,50 @@
+{
+    "generated_at": "2026-08-01T11:06:37.339355",
+    "project_root": "/home/stopzodiac/Projects/Aegis",
+    "platform": "Linux-7.0.12+kali-amd64-x86_64-with-glibc2.42",
+    "python_version": "3.13.14",
+    "python_executable": "/home/stopzodiac/Projects/Aegis/.venv/bin/python",
+    "virtual_environment": "/home/stopzodiac/Projects/Aegis/.venv",
+    "pip_package_count": 48,
+    "git": {
+        "version": "git version 2.53.0",
+        "branch": "master",
+        "commit": null,
+        "remote": ""
+    },
+    "ollama": {
+        "version": "Warning: could not connect to a running Ollama instance\nWarning: client version is 0.32.4"
+    },
+    "environment": {
+        "PATH": "/home/stopzodiac/Projects/Aegis/.venv/bin:/home/stopzodiac/.local/bin:/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games"
+    },
+    "sqlite_databases": [
+        {
+            "path": "aegis.db",
+            "size_bytes": 12288
+        },
+        {
+            "path": "data/project_index.db",
+            "size_bytes": 20480
+        },
+        {
+            "path": "data/aegis.db",
+            "size_bytes": 0
+        }
+    ],
+    "project": {
+        "files": 5677,
+        "directories": 722
+    },
+    "installed_tools": {
+        "python": "/home/stopzodiac/Projects/Aegis/.venv/bin/python",
+        "git": "/usr/bin/git",
+        "ollama": "/usr/local/bin/ollama",
+        "node": "/home/stopzodiac/.local/bin/node",
+        "npm": "/home/stopzodiac/.local/bin/npm",
+        "pnpm": null,
+        "docker": "/usr/bin/docker",
+        "cmake": null,
+        "gcc": "/usr/bin/gcc"
+    }
+}

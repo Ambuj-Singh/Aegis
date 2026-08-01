@@ -1,0 +1,15 @@
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from typing import TypedDict
+
+
+class ChatMessage(TypedDict):
+    role: str
+    content: str
+
+
+class BaseProvider(ABC):
+    @abstractmethod
+    def chat(self, messages: Sequence[ChatMessage]) -> str:
+        """Generate a response using a complete conversation."""
+        raise NotImplementedError

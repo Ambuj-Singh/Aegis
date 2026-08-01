@@ -1,0 +1,20 @@
+import typer
+
+from aegis.version import __version__
+
+app = typer.Typer(
+    help="Aegis Personal AI Assistant",
+    no_args_is_help=True,
+)
+
+@app.command()
+def version():
+    """Show Aegis version"""
+    typer.echo(__version__)
+
+@app.command()
+def chat():
+    """Launch chat"""
+    typer.echo("🛡️  Aegis v0.1")
+    typer.echo("")
+    typer.echo("Chat engine coming in Step 5...")

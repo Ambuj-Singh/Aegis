@@ -1,0 +1,21 @@
+Metadata-Version: 2.4
+Name: aegis
+Version: 0.1.0
+Summary: Personal Local AI Assistant
+Requires-Python: >=3.13
+License-File: LICENSE
+Requires-Dist: typer
+Requires-Dist: rich
+Requires-Dist: httpx
+Requires-Dist: aiohttp
+Requires-Dist: pydantic
+Requires-Dist: python-dotenv
+Requires-Dist: orjson
+Requires-Dist: sqlalchemy
+Requires-Dist: aiosqlite
+Requires-Dist: GitPython
+Requires-Dist: watchdog
+Requires-Dist: psutil
+Requires-Dist: discord.py
+Requires-Dist: playwright
+Dynamic: license-file

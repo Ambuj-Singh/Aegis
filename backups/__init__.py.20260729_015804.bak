@@ -1,0 +1,131 @@
+import typer
+
+from aegis.config import DEFAULT_MODEL
+from aegis.core.llm import llm
+from aegis.providers.base import ChatMessage
+from aegis.version import __version__
+
+app = typer.Typer(
+    help="Aegis Personal AI Assistant",
+    no_args_is_help=True,
+)
+
+SYSTEM_PROMPT = """
+You are Aegis, a local-first software-development assistant.
+
+Guidelines:
+- Be practical, accurate, and direct.
+- Keep simple answers concise.
+- Retain relevant information from the current conversation.
+- Never claim that you ran commands or edited files unless tools actually did so.
+- Do not expose credentials or secrets.
+""".strip()
+
+
+@app.command()
+def version() -> None:
+    """Show the installed Aegis version."""
+    typer.echo(__version__)
+
+
+@app.command()
+def chat() -> None:
+    """Start an interactive conversation with Aegis."""
+
+    messages: list[ChatMessage] = [
+        {
+            "role": "system",
+            "content": SYSTEM_PROMPT,
+        }
+    ]
+
+    typer.echo()
+    typer.echo(f"🛡️  Aegis v{__version__}")
+    typer.echo()
+    typer.echo(f"Model    : {DEFAULT_MODEL}")
+    typer.echo("Provider : Ollama")
+    typer.echo("Memory   : Current session")
+    typer.echo()
+    typer.echo("Commands : /clear, /history, exit")
+    typer.echo()
+
+    while True:
+        try:
+            prompt = input("You > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            typer.echo("\nGoodbye.")
+            break
+
+        if not prompt:
+            continue
+
+        normalized = prompt.lower()
+
+        if normalized in {"exit", "quit", "/exit", "/quit"}:
+            typer.echo("Goodbye.")
+            break
+
+        if normalized == "/clear":
+            messages = [
+                {
+                    "role": "system",
+                    "content": SYSTEM_PROMPT,
+                }
+            ]
+            typer.echo("Conversation history cleared.\n")
+            continue
+
+        if normalized == "/history":
+            visible_messages = [
+                message
+                for message in messages
+                if message["role"] != "system"
+            ]
+
+            if not visible_messages:
+                typer.echo("No conversation history.\n")
+                continue
+
+            typer.echo()
+            for message in visible_messages:
+                label = (
+                    "You"
+                    if message["role"] == "user"
+                    else "Aegis"
+                )
+                typer.echo(f"{label}: {message['content']}")
+            typer.echo()
+            continue
+
+        messages.append(
+            {
+                "role": "user",
+                "content": prompt,
+            }
+        )
+
+        typer.echo()
+        typer.echo("Thinking...")
+        typer.echo()
+
+        try:
+            answer = llm.chat(messages)
+        except Exception as exc:
+            messages.pop()
+            typer.secho(
+                f"Provider error: {exc}",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            typer.echo()
+            continue
+
+        messages.append(
+            {
+                "role": "assistant",
+                "content": answer,
+            }
+        )
+
+        typer.echo(f"Aegis > {answer}")
+        typer.echo()

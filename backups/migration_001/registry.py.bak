@@ -1,0 +1,52 @@
+from typing import Any
+
+from aegis.tools.base import BaseTool, ToolResult
+from aegis.tools.filesystem import (
+    ListFilesTool,
+    ReadFileTool,
+    SearchFilesTool,
+)
+from aegis.tools.terminal import TerminalTool
+
+
+class ToolRegistry:
+    def __init__(self) -> None:
+        tools: list[BaseTool] = [
+            ListFilesTool(),
+            ReadFileTool(),
+            SearchFilesTool(),
+            TerminalTool(),
+        ]
+
+        self._tools = {
+            tool.name: tool
+            for tool in tools
+        }
+
+    def names(self) -> list[str]:
+        return sorted(self._tools)
+
+    def descriptions(self) -> dict[str, str]:
+        return {
+            name: tool.description
+            for name, tool in sorted(self._tools.items())
+        }
+
+    def execute(
+        self,
+        name: str,
+        **kwargs: Any,
+    ) -> ToolResult:
+        tool = self._tools.get(name)
+
+        if tool is None:
+            return ToolResult(
+                success=False,
+                output="",
+                error=f"Unknown tool: {name}",
+            )
+
+        return tool.run(**kwargs)
+
+
+tool_registry = ToolRegistry()

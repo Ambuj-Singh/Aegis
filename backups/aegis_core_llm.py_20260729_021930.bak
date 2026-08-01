@@ -1,0 +1,15 @@
+from collections.abc import Sequence
+
+from aegis.providers.base import ChatMessage
+from aegis.providers.ollama import OllamaProvider
+
+
+class LLM:
+    def __init__(self) -> None:
+        self.provider = OllamaProvider()
+
+    def chat(self, messages: Sequence[ChatMessage]) -> str:
+        return self.provider.chat(messages)
+
+
+llm = LLM()

@@ -1,0 +1,63 @@
+from collections.abc import Sequence
+from typing import Any
+
+import requests
+
+from aegis.config import DEFAULT_MODEL
+from aegis.providers.base import BaseProvider, ChatMessage
+
+
+class OllamaProvider(BaseProvider):
+    def __init__(
+        self,
+        base_url: str = "http://localhost:11434",
+        model: str = DEFAULT_MODEL,
+        timeout_seconds: int = 600,
+    ) -> None:
+        self.chat_url = f"{base_url.rstrip('/')}/api/chat"
+        self.model = model
+        self.timeout_seconds = timeout_seconds
+
+    def chat(self, messages: Sequence[ChatMessage]) -> str:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": list(messages),
+            "stream": False,
+            "options": {
+                "temperature": 0.2,
+                "num_ctx": 4096,
+            },
+        }
+
+        try:
+            response = requests.post(
+                self.chat_url,
+                json=payload,
+                timeout=self.timeout_seconds,
+            )
+            response.raise_for_status()
+        except requests.ConnectionError as exc:
+            raise RuntimeError(
+                "Cannot connect to Ollama at "
+                f"{self.chat_url}. Start Ollama with: ollama serve"
+            ) from exc
+        except requests.Timeout as exc:
+            raise RuntimeError(
+                f"Ollama did not respond within {self.timeout_seconds} seconds."
+            ) from exc
+        except requests.HTTPError as exc:
+            details = response.text[:500]
+            raise RuntimeError(
+                f"Ollama returned HTTP {response.status_code}: {details}"
+            ) from exc
+
+        data = response.json()
+
+        try:
+            content = data["message"]["content"]
+        except (KeyError, TypeError) as exc:
+            raise RuntimeError(
+                f"Unexpected Ollama response: {data}"
+            ) from exc
+
+        return str(content).strip()
