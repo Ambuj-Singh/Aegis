@@ -3,13 +3,16 @@ from aegis.database.database import (
     ChatMessage,
     ChatSession,
     SessionLocal,
+    initialize_database,
 )
 
 
 class SessionManager:
 
     def __init__(self) -> None:
+        initialize_database()
         self.db = SessionLocal()
+        self._closed = False
 
         session = (
             self.db.query(ChatSession)
@@ -74,3 +77,14 @@ class SessionManager:
             )
             .count()
         )
+
+    def close(self) -> None:
+        if not self._closed:
+            self.db.close()
+            self._closed = True
+
+    def __enter__(self) -> "SessionManager":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()

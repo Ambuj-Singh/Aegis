@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "aegis"
 version = "0.1.0"
 description = "Personal Local AI Assistant"
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 
 dependencies = [
     "typer",
@@ -22,11 +22,20 @@ dependencies = [
     "watchdog",
     "psutil",
     "discord.py",
-    "playwright"
+    "playwright",
+    "requests",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
 ]
 
 [project.scripts]
 aegis = "aegis.cli:app"
 
-[tool.setuptools]
-packages = ["aegis"]
+[tool.setuptools.packages.find]
+include = ["aegis*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

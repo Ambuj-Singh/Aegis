@@ -22,9 +22,20 @@ Rules:
 class Orchestrator:
 
     def __init__(self) -> None:
-        self.session = SessionManager()
+        self._session: SessionManager | None = None
         self.last_model: str | None = None
         self.last_elapsed_seconds: float | None = None
+
+    @property
+    def session(self) -> SessionManager:
+        if self._session is None:
+            self._session = SessionManager()
+        return self._session
+
+    def close(self) -> None:
+        if self._session is not None:
+            self._session.close()
+            self._session = None
 
     def chat_stream(
         self,

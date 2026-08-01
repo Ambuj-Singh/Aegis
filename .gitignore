@@ -16,6 +16,14 @@ logs/
 
 # Cache
 data/cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Packaging
+build/
+dist/
+*.egg-info/
 
 # IDE
 .vscode/

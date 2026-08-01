@@ -1,4 +1,5 @@
-from pathlib import Path
+from datetime import datetime, timezone
+
 from sqlalchemy import create_engine
 from sqlalchemy import Column
 from sqlalchemy import Integer
@@ -7,14 +8,11 @@ from sqlalchemy import Text
 from sqlalchemy import DateTime
 from sqlalchemy import ForeignKey
 from sqlalchemy.orm import declarative_base
-from sqlalchemy.orm import relationship
 from sqlalchemy.orm import sessionmaker
-from datetime import datetime
 
-ROOT = Path(__file__).resolve().parents[2]
-DB = ROOT / "aegis.db"
+from aegis.config import DATABASE_PATH
 
-engine = create_engine(f"sqlite:///{DB}")
+engine = create_engine(f"sqlite:///{DATABASE_PATH}")
 
 SessionLocal = sessionmaker(bind=engine)
 
@@ -27,9 +25,9 @@ class ChatSession(Base):
 
     id = Column(Integer, primary_key=True)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
-    updated_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
 class ChatMessage(Base):
@@ -49,7 +47,9 @@ class ChatMessage(Base):
 
     created_at = Column(
         DateTime,
-        default=datetime.utcnow
+        default=lambda: datetime.now(timezone.utc)
     )
 
-Base.metadata.create_all(engine)
+def initialize_database() -> None:
+    """Create the chat tables when chat persistence is first needed."""
+    Base.metadata.create_all(engine)

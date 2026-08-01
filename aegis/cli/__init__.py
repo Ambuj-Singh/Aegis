@@ -78,6 +78,13 @@ def chat() -> None:
     typer.echo("Type exit to quit.")
     typer.echo()
 
+    try:
+        _chat_loop()
+    finally:
+        orchestrator.close()
+
+
+def _chat_loop() -> None:
     while True:
         try:
             prompt = input("You > ").strip()
@@ -246,4 +253,3 @@ def plan(
     typer.echo()
     typer.echo(execution_plan.as_text())
     typer.echo()
-

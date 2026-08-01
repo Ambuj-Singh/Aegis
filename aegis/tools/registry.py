@@ -8,18 +8,6 @@ from aegis.tools.filesystem import (
 )
 
 
-def _load_optional_terminal_tool() -> BaseTool | None:
-    try:
-        from aegis.tools.terminal import TerminalTool
-    except (ImportError, AttributeError):
-        return None
-
-    try:
-        return TerminalTool()
-    except Exception:
-        return None
-
-
 class ToolRegistry:
     """Store and execute registered Aegis tools."""
 
@@ -29,11 +17,6 @@ class ToolRegistry:
             ReadFileTool(),
             SearchFilesTool(),
         ]
-
-        terminal_tool = _load_optional_terminal_tool()
-
-        if terminal_tool is not None:
-            tools.append(terminal_tool)
 
         self._tools: dict[str, BaseTool] = {
             tool.name: tool
