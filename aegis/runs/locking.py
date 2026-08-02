@@ -59,3 +59,44 @@ def exclusive_lock(lock_directory: Path, filename: str) -> Iterator[None]:
             finally:
                 os.close(file_fd)
         os.close(directory_fd)
+
+
+@contextmanager
+def existing_lock(
+    lock_directory: Path,
+    filename: str,
+    *,
+    shared: bool,
+) -> Iterator[None]:
+    """Open and lock an existing regular lock file without creating it."""
+
+    require_supported_platform()
+    import fcntl
+
+    directory_fd = os.open(
+        lock_directory,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+    )
+    file_fd = -1
+    try:
+        file_fd = os.open(
+            filename,
+            os.O_RDONLY | os.O_NOFOLLOW,
+            dir_fd=directory_fd,
+        )
+        information = os.fstat(file_fd)
+        if not stat.S_ISREG(information.st_mode):
+            raise LockingUnavailableError("workspace lock is not a regular file")
+        if information.st_mode & 0o077:
+            raise LockingUnavailableError(
+                "workspace lock permissions are not restrictive"
+            )
+        fcntl.flock(file_fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+    finally:
+        if file_fd >= 0:
+            try:
+                fcntl.flock(file_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(file_fd)
+        os.close(directory_fd)

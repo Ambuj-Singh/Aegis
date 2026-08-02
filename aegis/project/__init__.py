@@ -27,6 +27,11 @@ from aegis.project.retrieval import (
     SourceRetrievalResult,
     SourceRetriever,
 )
+from aegis.project.safety import (
+    first_symlink_component,
+    lexical_absolute,
+    reject_symlink_components,
+)
 
 __all__ = [
     'FileInfo',
@@ -51,6 +56,9 @@ __all__ = [
     'SourceRetrievalError',
     'SourceRetrievalResult',
     'SourceRetriever',
+    'first_symlink_component',
     'format_indexed_project',
     'format_project_summary',
+    'lexical_absolute',
+    'reject_symlink_components',
 ]

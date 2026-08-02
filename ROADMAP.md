@@ -27,6 +27,12 @@
 - [x] Stabilization test baseline
 - [x] Bounded run-control foundation (no worker or execution)
 - [x] Domain-neutral exact-action approval control records
+- [x] Versioned safe source projection and disposable workspace store
+- [x] Immutable inode-independent origin and internal checkpoints
+- [x] Aggregate reservations, leases, shared verification, and safe discard
+- [x] Bounded recent discarded history and domain-separated catalog compaction
+- [x] Persisted phased restore with explicit internal crash recovery
+- [x] Redacted workspace/checkpoint inspection CLI and split run receipts
 
 ## Incomplete or disabled
 
@@ -34,6 +40,8 @@
 - [ ] Vision input path
 - [ ] Explicit chat session selection and lifecycle commands
 - [ ] OS-level validation sandbox and network isolation
+- [ ] Public workspace creation, checkpoint creation, restore, and recovery
+- [ ] Native Git worktree/checkpoint adapter
 
 ## Planned
 

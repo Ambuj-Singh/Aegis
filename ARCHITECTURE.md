@@ -67,6 +67,19 @@ CLI run commands
      -> RunStore
         -> per-run revision CAS under POSIX advisory lock
         -> canonical checksummed JSON and same-directory atomic replacement
+
+CLI workspace/checkpoint commands
+  -> read-only list/status and shared-lock verification
+  -> confirmation-gated workspace discard with revision CAS
+  -> WorkspaceService internal lifecycle API
+     -> versioned descriptor-relative safe projection
+     -> immutable checkpoint payload + independent writable workspace copy
+     -> aggregate catalog reservation under fixed lock ordering
+     -> persisted phased restore transaction and explicit recovery
+     -> typed operation receipt (separate from run-state recording)
+  -> WorkspaceStore
+     -> catalog/source/workspace POSIX locks
+     -> bounded checksummed metadata records and owned payload directories
 ```
 
 The `project scan` command uses only the scanner and does not construct or write
@@ -159,6 +172,16 @@ unchanged.
 - `$XDG_STATE_HOME/aegis/runs/*.json` (or `~/.local/state/aegis/runs`):
   independent bounded run-control records. An absolute
   `AEGIS_RUN_STATE_ROOT` overrides the Aegis state root.
+- `$XDG_STATE_HOME/aegis/workspace-records/*.json`: bounded workspace lifecycle,
+  quota, checkpoint-descriptor, lease, restore-transaction, and audit metadata.
+- `$XDG_STATE_HOME/aegis/workspace-catalog.json`: bounded discarded-history
+  archive count, domain-separated cumulative digest, and at most one explicit
+  pending compacted-record deletion.
+- `$XDG_STATE_HOME/aegis/workspace-data/<workspace-id>/`: ownership evidence,
+  one writable projected tree, and physically separate immutable checkpoint
+  payloads/manifests.
+- `$XDG_STATE_HOME/aegis/workspace-locks/`: the catalog/quota lock,
+  source-identity locks, and existing per-workspace locks.
 
 The stores intentionally remain separate. Their paths are defined centrally in
 `aegis.config`. Schema initialization is explicit and occurs when the relevant
@@ -260,6 +283,102 @@ their own domain-separated archive chain. Pending and unexpired approved
 records are retained; explicitly expired approved records are final and
 compactable.
 
+### Checkpoints and disposable workspaces
+
+Workspace projection policy version 1 is deliberately independent from source
+retrieval policy. Retrieval selects small model-context excerpts; projection
+builds a restorable safe tree. Projection enumerates deterministic directory
+entries through no-follow descriptors, checks pre/post identities and the
+source-root device, and performs bounded descriptor reads and writes. Included
+symlinks, hardlinks, sparse or special files, mount crossings, non-UTF-8/control
+paths, and unsupported xattrs/ACLs fail closed. Generated/dependency trees,
+Git metadata, databases, build artifacts, and credential-like paths are skipped
+by path/name policy only. Every skipped entry is retained as bounded manifest
+metadata; Aegis does not claim complete secret detection.
+
+The tree fingerprint is
+`SHA256("AEGIS-WORKSPACE-TREE-V1\\0" || canonical_sorted_entries)`. Each entry
+contains the exact relative UTF-8 path, type, supported permission mode, size,
+file-content SHA-256, and modification timestamp. Atime, ctime, inode, UID/GID,
+ACLs, and xattrs are outside portable snapshot identity. Device/inode values are
+race and source-identity evidence only. “Exact restore” therefore means the
+declared projection and supported metadata, not every host-filesystem property;
+ordinary source reads may update atime.
+
+The projection caps are exactly 5,000 files, 2,000 directories, 16 MiB per
+file, 256 MiB total content, 4 MiB per manifest, 2,048 excluded entries, and
+1,024 UTF-8 bytes per included or excluded path. Catalog/storage caps are 128
+active workspace records, 128 recent discarded records, 32 checkpoint
+descriptors per workspace, 2 MiB per workspace metadata record, 4 KiB per
+catalog record, 2 KiB per canonical archive summary, and 2 GiB aggregate
+reserved bytes. The global catalog lock makes each
+reservation visible before payload writes. Initial preparation reserves the
+origin checkpoint, writable tree, and staging/rollback overhead; checkpoint and
+restore operations reserve their transient payloads before writing. Free-space
+observation is advisory; the persisted reservation is authoritative. Crashed
+preparations retain capacity until explicit abandonment/discard.
+
+Discard uses persisted `deletion_started`, `payload_deleted`, and
+`control_cleanup_started` phases. The reservation and active slot are retained
+through safe payload deletion and removal of the owned control directory. Only
+the final canonical record replacement changes lifecycle to `discarded` and
+releases the reservation. A crash before that point leaves an explicit
+`discarding` record for internal recovery; a crash after it leaves a durable
+discarded record with zero reservation.
+
+Discarded history is ordered by discard timestamp and workspace UUID. When the
+recent window is full, the oldest fully discarded record is folded into:
+
+```text
+SHA256(
+  "AEGIS-WORKSPACE-CATALOG-ARCHIVE-V1\\0"
+  || previous_digest
+  || canonical_safe_discarded_summary
+)
+```
+
+The catalog first persists the updated count/digest and pending deletion ID,
+then removes the individual record, then clears the pending ID. A crash is
+therefore explicit and idempotently completed by the next catalog mutation.
+Read-only list/status operations neither compact nor reconcile. Default listing
+filters discarded records; `--include-discarded` shows only the retained window
+plus aggregate archive evidence.
+
+The fixed acquisition order is catalog/quota, optional source identity, then
+workspace. Long verification opens the already-existing workspace lock shared;
+restore/discard metadata mutations use it exclusively. Status/list never create
+storage or locks. A missing lock for an existing record is corruption. Active
+leases and transitional/recovery states refuse stable verification.
+
+Origin and internal checkpoint files are ordinary bounded copies finalized
+read-only, never hardlinks to the writable workspace; regular-file inode
+independence is verified. Read-only mode and ownership nonces/checksums are
+coordination/integrity evidence, not authentication against the same OS user.
+Normal `.git` directories contribute only bounded read-only `HEAD`/`index`
+hashes; a linked-worktree `.git` file contributes only its own bounded hash and
+is never parsed to external metadata. `.git` itself is never projected.
+
+Portable restore is explicitly not a single atomic directory exchange. Before
+each rename it persists and fsyncs one of the fixed phases
+`staging_created`, `current_tree_moved`, `replacement_installed`, or
+`replacement_verified`; rollback similarly records `rollback_started` and
+`rollback_completed`. The previous tree is quarantined intact until the full
+replacement verifies and durable metadata advances. Ordinary failures attempt
+rollback. Crash injection leaves `recovery_required`; status/verify do not
+repair it. Explicit internal recovery rolls back phases before durable
+replacement verification and completes an already verified replacement after
+rechecking it against the immutable checkpoint. Restore/recovery are not public
+CLI commands.
+
+Workspace operations return typed receipts containing workspace/checkpoint IDs,
+workspace revision, fixed event kind, UTC timestamp, and a domain-separated
+operation fingerprint. `RunService.record_workspace_event()` validates that
+receipt and performs a separate run-store audit mutation. The two stores are
+not one transaction: failed run recording never rolls back completed workspace
+work, and failed workspace work emits no success receipt. Source paths remain
+private workspace metadata and are absent from default CLI output and run audit
+events.
+
 The Ollama endpoint and configured model names retain local defaults and may be
 overridden with `AEGIS_OLLAMA_URL`, `AEGIS_FAST_MODEL`,
 `AEGIS_CODING_MODEL`, and `AEGIS_VISION_MODEL`. Empty or whitespace-only values
@@ -279,7 +398,8 @@ reviewer-driven remediation, broader sandboxing, additional specialist agents,
 long-term memory agents, and executable skills are future work. Remaining empty
 package directories are placeholders, not working components.
 
-The run foundation does not include a worker, scheduler, daemon, retry loop,
-model invocation, command execution, networking, Git operation, checkpoint, or
-autonomous patch application. Controller-only methods remain internal until a
-separately reviewed controller exists.
+The run/workspace foundation does not include a worker, scheduler, daemon,
+retry loop, model invocation, command execution, networking, Git subprocess,
+source restoration, or autonomous patch application. Workspace creation,
+checkpoint creation, leases, restore, recovery, and controller methods remain
+internal until a separately reviewed controller exists.

@@ -154,6 +154,12 @@ class AuditEventType(StrEnum):
     APPROVAL_EXPIRED = "approval_expired"
     APPROVAL_CANCELLED = "approval_cancelled"
     APPROVAL_CONSUMED = "approval_consumed"
+    WORKSPACE_CREATED = "workspace_created"
+    WORKSPACE_CHECKPOINT_CREATED = "workspace_checkpoint_created"
+    WORKSPACE_CHECKPOINT_VERIFIED = "workspace_checkpoint_verified"
+    WORKSPACE_RESTORE_REQUESTED = "workspace_restore_requested"
+    WORKSPACE_RESTORE_COMPLETED = "workspace_restore_completed"
+    WORKSPACE_DISCARDED = "workspace_discarded"
 
 
 class ReasonCode(StrEnum):
@@ -183,6 +189,12 @@ class ReasonCode(StrEnum):
     APPROVAL_LIFETIME_EXPIRED = "approval_lifetime_expired"
     RUN_CANCELLED_APPROVAL = "run_cancelled_approval"
     AUTHORIZED_ACTION_CONSUMED = "authorized_action_consumed"
+    WORKSPACE_CREATED = "workspace_created"
+    WORKSPACE_CHECKPOINT_CREATED = "workspace_checkpoint_created"
+    WORKSPACE_CHECKPOINT_VERIFIED = "workspace_checkpoint_verified"
+    WORKSPACE_RESTORE_REQUESTED = "workspace_restore_requested"
+    WORKSPACE_RESTORE_COMPLETED = "workspace_restore_completed"
+    WORKSPACE_DISCARDED = "workspace_discarded"
 
 
 class ApprovalStatus(StrEnum):
