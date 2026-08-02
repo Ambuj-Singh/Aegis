@@ -642,6 +642,17 @@ class RunStore:
                 raise RunValidationError("running controller attempt requires a lease")
             if state.lifecycle in TERMINAL_LIFECYCLES:
                 raise RunValidationError("terminal run cannot retain a controller attempt")
+            if attempt.charged_model_calls > usage.model_calls:
+                raise RunValidationError("controller model charge exceeds run usage")
+            if attempt.charged_execution_actions > usage.execution_actions:
+                raise RunValidationError("controller execution charge exceeds run usage")
+            if (
+                attempt.application_transaction_id is not None
+                and attempt.charged_execution_actions < 1
+            ):
+                raise RunValidationError("application evidence lacks an execution charge")
+            if attempt.final_evidence_digest is not None and attempt.worker_outcome_code is None:
+                raise RunValidationError("final worker evidence lacks an outcome")
         resolved = state.last_resolved_controller_attempt
         if resolved is not None:
             canonical_run_id(resolved.attempt_id)
@@ -655,6 +666,10 @@ class RunStore:
                 raise RunValidationError("committed attempt retained as resolved uncommitted")
             if attempt is not None and attempt.attempt_id == resolved.attempt_id:
                 raise RunValidationError("controller attempt is both pending and resolved")
+            if resolved.charged_model_calls > usage.model_calls:
+                raise RunValidationError("resolved model charge exceeds run usage")
+            if resolved.charged_execution_actions > usage.execution_actions:
+                raise RunValidationError("resolved execution charge exceeds run usage")
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

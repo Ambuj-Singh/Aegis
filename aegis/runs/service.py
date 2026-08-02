@@ -419,6 +419,7 @@ class RunService:
         source_identity_sha256: str,
         baseline_checkpoint_id: str,
         baseline_tree_fingerprint: str,
+        worker_policy_digest: str | None = None,
     ) -> RunRecord:
         """Charge and persist one controller attempt before workspace mutation."""
 
@@ -426,6 +427,8 @@ class RunService:
             canonical_run_id(value)
         validate_sha256(source_identity_sha256, "controller source identity")
         validate_sha256(baseline_tree_fingerprint, "controller baseline tree")
+        if worker_policy_digest is not None:
+            validate_sha256(worker_policy_digest, "worker policy digest")
 
         def update(record: RunRecord) -> RunRecord:
             state = record.state
@@ -456,6 +459,7 @@ class RunService:
                 baseline_tree_fingerprint=baseline_tree_fingerprint,
                 started_at_utc=now,
                 started_run_revision=revision,
+                worker_policy_digest=worker_policy_digest,
             )
             replacement = replace(
                 state,
@@ -467,6 +471,127 @@ class RunService:
             return self._replace_with_audit_state(
                 record,
                 replacement,
+                timestamp=now,
+                actor=ActorCategory.CONTROLLER,
+                event_type=AuditEventType.SAFE_POINT_RECORDED,
+                reason=ReasonCode.CONTROLLER_SAFE_POINT,
+            )
+
+        return self.store.mutate(run_id, expected_revision, update)
+
+    def charge_controller_attempt_action(
+        self,
+        run_id: str,
+        *,
+        expected_revision: int,
+        lease_id: str,
+        owner_id: str,
+        attempt_id: str,
+        action: str,
+    ) -> RunRecord:
+        """Durably charge one production action before it can begin."""
+
+        canonical_run_id(attempt_id)
+        if action not in {"model_call", "application", "validation_process"}:
+            raise RunServiceError("controller action category is invalid")
+
+        def update(record: RunRecord) -> RunRecord:
+            state = record.state
+            self._validate_lease_identity(state, lease_id, owner_id)
+            attempt = state.controller_attempt
+            if attempt is None or attempt.attempt_id != attempt_id:
+                raise RunServiceError("controller attempt identity mismatch")
+            if attempt.worker_policy_digest is None:
+                raise RunServiceError("test controller attempt cannot precharge actions")
+            if action == "model_call":
+                if attempt.charged_model_calls != 0:
+                    raise RunServiceError("production iteration model call is already charged")
+                deltas = BudgetDeltas(model_calls=1)
+                charged = replace(attempt, charged_model_calls=1, worker_phase="model_charged")
+            else:
+                maximum = 1 if action == "application" else 3
+                if action == "application" and attempt.charged_execution_actions != 0:
+                    raise RunServiceError("application action is already charged")
+                if attempt.charged_execution_actions >= maximum:
+                    raise RunServiceError("production execution-action bound is exhausted")
+                deltas = BudgetDeltas(execution_actions=1)
+                charged = replace(
+                    attempt,
+                    charged_execution_actions=attempt.charged_execution_actions + 1,
+                    worker_phase=(
+                        "application_charged"
+                        if action == "application"
+                        else "validation_charged"
+                    ),
+                )
+            now_dt, now = self._now_parts(state.last_accepted_clock_utc)
+            usage = self._accrue_runtime(record, now_dt)
+            usage = self._apply_budget_deltas(
+                usage,
+                deltas,
+                record.specification.budget_limits,
+            )
+            return self._replace_with_audit_state(
+                record,
+                replace(
+                    state,
+                    budget_usage=usage,
+                    running_interval_started_at_utc=now,
+                    last_accepted_clock_utc=now,
+                    controller_attempt=charged,
+                ),
+                timestamp=now,
+                actor=ActorCategory.CONTROLLER,
+                event_type=AuditEventType.SAFE_POINT_RECORDED,
+                reason=ReasonCode.CONTROLLER_SAFE_POINT,
+            )
+
+        return self.store.mutate(run_id, expected_revision, update)
+
+    def record_controller_attempt_evidence(
+        self,
+        run_id: str,
+        *,
+        expected_revision: int,
+        lease_id: str,
+        owner_id: str,
+        attempt_id: str,
+        worker_phase: str,
+        worker_outcome_code: str | None = None,
+        application_transaction_id: str | None = None,
+        proposal_digest: str | None = None,
+        final_evidence_digest: str | None = None,
+    ) -> RunRecord:
+        """Record only bounded production reconciliation evidence."""
+
+        canonical_run_id(attempt_id)
+        if proposal_digest is not None:
+            validate_sha256(proposal_digest, "proposal digest")
+        if final_evidence_digest is not None:
+            validate_sha256(final_evidence_digest, "worker final evidence digest")
+
+        def update(record: RunRecord) -> RunRecord:
+            state = record.state
+            self._validate_lease_identity(state, lease_id, owner_id)
+            attempt = state.controller_attempt
+            if attempt is None or attempt.attempt_id != attempt_id:
+                raise RunServiceError("controller attempt identity mismatch")
+            if attempt.worker_policy_digest is None:
+                raise RunServiceError("test controller attempt cannot record worker evidence")
+            now = self._now(state.last_accepted_clock_utc)
+            updated = replace(
+                attempt,
+                worker_phase=worker_phase,
+                worker_outcome_code=worker_outcome_code,
+                application_transaction_id=(
+                    application_transaction_id or attempt.application_transaction_id
+                ),
+                proposal_digest=proposal_digest or attempt.proposal_digest,
+                final_evidence_digest=final_evidence_digest or attempt.final_evidence_digest,
+            )
+            return self._replace_with_audit_state(
+                record,
+                replace(state, last_accepted_clock_utc=now, controller_attempt=updated),
                 timestamp=now,
                 actor=ActorCategory.CONTROLLER,
                 event_type=AuditEventType.SAFE_POINT_RECORDED,

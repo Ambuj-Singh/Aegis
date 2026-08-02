@@ -39,6 +39,8 @@ from aegis.workspaces.models import (
     CatalogArchiveStatus,
     DiscardPhase,
     DiscardTransaction,
+    ApplicationPhase,
+    ApplicationTransaction,
     IntegrityStatus,
     ProjectionLimits,
     RestorePhase,
@@ -181,6 +183,7 @@ class WorkspaceStore:
                     workspace_dir.mkdir(mode=0o700)
                     created_data = True
                     (workspace_dir / "checkpoints").mkdir(mode=0o700)
+                    (workspace_dir / "applications").mkdir(mode=0o700)
                     self._write_owner_marker(record)
                     lock_path = self.locks_directory / f"{record.workspace_id}.lock"
                     descriptor = os.open(
@@ -461,6 +464,14 @@ class WorkspaceStore:
 
     def checkpoints_directory(self, workspace_id: str) -> Path:
         return self.workspace_directory(workspace_id) / "checkpoints"
+
+    def applications_directory(self, workspace_id: str) -> Path:
+        return self.workspace_directory(workspace_id) / "applications"
+
+    def application_directory(self, workspace_id: str, staging_name: str) -> Path:
+        if re.fullmatch(r"application-[0-9a-f-]{36}", staging_name) is None:
+            raise WorkspaceValidationError("application staging name is invalid")
+        return self.applications_directory(workspace_id) / staging_name
 
     def checkpoint_directory(self, workspace_id: str, checkpoint_id: str) -> Path:
         return self.checkpoints_directory(workspace_id) / validate_uuid(
@@ -1047,8 +1058,9 @@ class WorkspaceStore:
 
 
 def workspace_record_from_dict(raw: Any) -> WorkspaceRecord:
-    if not isinstance(raw, dict) or set(raw) != {
+    expected = {
         "audit",
+        "application_transaction",
         "checkpoint_runtime",
         "checkpoints",
         "created_at_utc",
@@ -1070,6 +1082,10 @@ def workspace_record_from_dict(raw: Any) -> WorkspaceRecord:
         "workspace_id",
         "retired_controller_checkpoint_archive",
         "recent_retired_controller_checkpoints",
+    }
+    if not isinstance(raw, dict) or frozenset(raw) not in {
+        frozenset(expected),
+        frozenset(expected - {"application_transaction"}),
     }:
         raise WorkspaceValidationError("workspace record fields are invalid")
     source = _mapping(raw["source_identity"], "source identity")
@@ -1077,6 +1093,7 @@ def workspace_record_from_dict(raw: Any) -> WorkspaceRecord:
     lease_raw = raw["lease"]
     transaction_raw = raw["restore_transaction"]
     discard_raw = raw["discard_transaction"]
+    application_raw = raw.get("application_transaction")
     return WorkspaceRecord(
         workspace_id=raw["workspace_id"],
         run_id=raw["run_id"],
@@ -1137,6 +1154,24 @@ def workspace_record_from_dict(raw: Any) -> WorkspaceRecord:
             else DiscardTransaction(
                 phase=DiscardPhase(discard_raw["phase"]),
                 started_at_utc=discard_raw["started_at_utc"],
+            )
+        ),
+        application_transaction=(
+            None
+            if application_raw is None
+            else ApplicationTransaction(
+                transaction_id=application_raw["transaction_id"],
+                attempt_id=application_raw["attempt_id"],
+                baseline_checkpoint_id=application_raw["baseline_checkpoint_id"],
+                baseline_tree_fingerprint=application_raw["baseline_tree_fingerprint"],
+                worker_policy_digest=application_raw["worker_policy_digest"],
+                proposal_digest=application_raw["proposal_digest"],
+                phase=ApplicationPhase(application_raw["phase"]),
+                staging_name=application_raw["staging_name"],
+                logical_written_bytes=application_raw["logical_written_bytes"],
+                physical_written_bytes=application_raw["physical_written_bytes"],
+                rollback_reserved_bytes=application_raw["rollback_reserved_bytes"],
+                changed_path_digests=tuple(application_raw["changed_path_digests"]),
             )
         ),
         audit=tuple(

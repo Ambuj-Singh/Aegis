@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import hashlib
+import time
 from uuid import UUID, uuid4
 
 from aegis.controller.models import (
@@ -13,7 +14,7 @@ from aegis.controller.models import (
     ControllerOutcome,
     ControllerOutcomeCode,
     IterationResult,
-    WorkspaceRootCapability,
+    TestWorkspaceRootCapability,
 )
 from aegis.runs.models import (
     ApprovalStatus,
@@ -23,6 +24,7 @@ from aegis.runs.models import (
     Lifecycle,
     SafePointRequest,
     TERMINAL_LIFECYCLES,
+    Capability,
 )
 from aegis.runs.service import RunService, RunServiceError
 from aegis.runs.store import RunConflictError, canonical_json_bytes, canonical_run_id
@@ -37,10 +39,76 @@ from aegis.workspaces.models import (
 )
 from aegis.workspaces.service import WorkspaceService, WorkspaceServiceError
 from aegis.workspaces.store import WorkspaceConflictError
+from aegis.worker.models import (
+    MAX_WORKER_SECONDS,
+    PRODUCTION_LEASE_SECONDS,
+    LEASE_SAFETY_MARGIN_SECONDS,
+    ProductionIterationWorker,
+    ProductionWorkerRequest,
+    WorkerIterationResult,
+    WorkerOutcome,
+    WorkerPhase,
+)
+from aegis.worker.service import WorkspaceRecoveryRequired
 
 
 CHECKPOINT_INTENT_DOMAIN = b"AEGIS-CONTROLLER-CHECKPOINT-INTENT-V1\x00"
-IterationWorker = Callable[[WorkspaceRootCapability], IterationResult]
+IterationWorker = Callable[[TestWorkspaceRootCapability], IterationResult]
+
+
+class _ProductionStop(Exception):
+    def __init__(self, result: WorkerIterationResult) -> None:
+        super().__init__(result.outcome.value)
+        self.result = result
+
+
+class _ControllerActionMeter:
+    def __init__(self, controller: "ControllerService", run_id: str, owner_id: str) -> None:
+        self.controller = controller
+        self.run_id = run_id
+        self.owner_id = owner_id
+
+    def charge(self, action: str) -> None:
+        run = self.controller.runs.store.read(self.run_id)
+        attempt = run.state.controller_attempt
+        lease = run.state.lease
+        if attempt is None or lease is None:
+            raise RunServiceError("production action has no active attempt")
+        self.controller.runs.charge_controller_attempt_action(
+            self.run_id,
+            expected_revision=run.state.revision,
+            lease_id=lease.lease_id,
+            owner_id=self.owner_id,
+            attempt_id=attempt.attempt_id,
+            action=action,
+        )
+
+    def record_phase(
+        self,
+        phase: WorkerPhase,
+        *,
+        outcome: WorkerOutcome | None = None,
+        transaction_id: str | None = None,
+        proposal_digest: str | None = None,
+        evidence_digest: str | None = None,
+    ) -> None:
+        run = self.controller.runs.store.read(self.run_id)
+        attempt = run.state.controller_attempt
+        lease = run.state.lease
+        if attempt is None or lease is None:
+            raise RunServiceError("production evidence has no active attempt")
+        self.controller.runs.record_controller_attempt_evidence(
+            self.run_id,
+            expected_revision=run.state.revision,
+            lease_id=lease.lease_id,
+            owner_id=self.owner_id,
+            attempt_id=attempt.attempt_id,
+            worker_phase=phase.value,
+            worker_outcome_code=None if outcome is None else outcome.value,
+            application_transaction_id=transaction_id,
+            proposal_digest=proposal_digest,
+            final_evidence_digest=evidence_digest,
+        )
 
 
 class ControllerService:
@@ -55,6 +123,141 @@ class ControllerService:
         self.workspaces = workspace_service
         self._uuid_factory = uuid_factory
 
+    def run_production_iteration(
+        self,
+        run_id: str,
+        workspace_id: str,
+        *,
+        expected_source_identity_sha256: str,
+        worker: ProductionIterationWorker,
+    ) -> ControllerOutcome:
+        """Run one typed production iteration; no test capability crosses this API."""
+
+        if (
+            MAX_WORKER_SECONDS + LEASE_SAFETY_MARGIN_SECONDS
+            >= PRODUCTION_LEASE_SECONDS
+            or PRODUCTION_LEASE_SECONDS > 300
+        ):
+            raise ValueError("production deadlines do not fit the maximum lease")
+        if not hasattr(worker, "policy") or not callable(getattr(worker, "run", None)):
+            raise TypeError("production execution requires a typed production worker")
+        policy = worker.policy
+        initial_run = self.runs.store.read(canonical_run_id(run_id))
+        if policy.workspace_scope_id not in {
+            item.scope_id for item in initial_run.specification.scopes
+        }:
+            raise ValueError("production worker policy names an unknown workspace scope")
+        holder: dict[str, WorkerIterationResult] = {}
+
+        def production_callback() -> IterationResult:
+            run = self.runs.store.read(run_id)
+            workspace = self.workspaces.store.read(workspace_id)
+            attempt = run.state.controller_attempt
+            run_lease = run.state.lease
+            workspace_lease = workspace.lease
+            if attempt is None or run_lease is None or workspace_lease is None:
+                raise RunServiceError("production callback lacks an active leased attempt")
+            capability = self.workspaces.issue_root_capability(
+                workspace_id,
+                expected_revision=workspace.revision,
+                lease_id=workspace_lease.lease_id,
+                owner_id=workspace_lease.owner_id,
+                expected_baseline_fingerprint=attempt.baseline_tree_fingerprint,
+                operation_policy_digest=policy.digest,
+                attempt_id=attempt.attempt_id,
+                baseline_checkpoint_id=attempt.baseline_checkpoint_id,
+            )
+            grants = tuple(
+                item.capability
+                for item in run.specification.authorization_manifest
+                if item.scope_id == policy.workspace_scope_id
+            )
+            meter = _ControllerActionMeter(self, run_id, run_lease.owner_id)
+            remaining_lease_seconds = (
+                self.workspaces._parse_timestamp(workspace_lease.expires_at_utc)
+                - self.workspaces._now_datetime(workspace.created_at_utc)
+            ).total_seconds()
+            if remaining_lease_seconds <= LEASE_SAFETY_MARGIN_SECONDS:
+                raise WorkspaceServiceError("production lease lacks its safety margin")
+            try:
+                result = worker.run(
+                    ProductionWorkerRequest(
+                        goal=run.specification.goal,
+                        capability=capability,
+                        meter=meter,
+                        policy=policy,
+                        deadline_monotonic=time.monotonic()
+                        + min(
+                            MAX_WORKER_SECONDS,
+                            remaining_lease_seconds - LEASE_SAFETY_MARGIN_SECONDS,
+                        ),
+                        authorized_capabilities=grants,
+                    )
+                )
+            except WorkspaceRecoveryRequired:
+                current = self.runs.store.read(run_id)
+                current_attempt = current.state.controller_attempt
+                result = WorkerIterationResult(
+                    WorkerOutcome.APPLICATION_FAILED,
+                    proposal_digest=(
+                        current_attempt.proposal_digest if current_attempt is not None else None
+                    ),
+                    observed_model_calls=(
+                        current_attempt.charged_model_calls if current_attempt is not None else 0
+                    ),
+                    observed_execution_actions=(
+                        current_attempt.charged_execution_actions if current_attempt is not None else 0
+                    ),
+                )
+            if type(result) is not WorkerIterationResult:
+                raise TypeError("production worker returned an invalid result type")
+            current = self.runs.store.read(run_id)
+            current_attempt = current.state.controller_attempt
+            if current_attempt is None:
+                raise RunServiceError("production result lost its pending attempt")
+            if (
+                result.observed_model_calls != current_attempt.charged_model_calls
+                or result.observed_execution_actions
+                != current_attempt.charged_execution_actions
+            ):
+                result = WorkerIterationResult(
+                    WorkerOutcome.WORKER_CONTRACT_VIOLATION,
+                    proposal_digest=current_attempt.proposal_digest,
+                    observed_model_calls=current_attempt.charged_model_calls,
+                    observed_execution_actions=current_attempt.charged_execution_actions,
+                )
+            holder["result"] = result
+            if result.outcome is not WorkerOutcome.SUCCESS:
+                raise _ProductionStop(result)
+            return IterationResult(
+                criterion_evaluations=result.criterion_evaluations,
+                model_calls=0,
+                execution_actions=0,
+                declared_written_bytes=result.observed_logical_written_bytes,
+            )
+
+        outcome = self.run_bounded(
+            run_id,
+            workspace_id,
+            expected_source_identity_sha256=expected_source_identity_sha256,
+            worker=lambda _capability: IterationResult(),
+            max_iterations=1,
+            _production_callback=production_callback,
+            _worker_policy_digest=policy.digest,
+            _lease_duration=PRODUCTION_LEASE_SECONDS,
+        )
+        result = holder.get("result")
+        return ControllerOutcome(
+            code=outcome.code,
+            invocation_id=outcome.invocation_id,
+            iterations_started=outcome.iterations_started,
+            iterations_committed=outcome.iterations_committed,
+            run_revision=outcome.run_revision,
+            workspace_revision=outcome.workspace_revision,
+            worker_outcome_code=None if result is None else result.outcome.value,
+            approval_action=None if result is None else result.approval_action,
+        )
+
     def run_bounded(
         self,
         run_id: str,
@@ -63,6 +266,9 @@ class ControllerService:
         expected_source_identity_sha256: str,
         worker: IterationWorker,
         max_iterations: int = 1,
+        _production_callback: Callable[[], IterationResult] | None = None,
+        _worker_policy_digest: str | None = None,
+        _lease_duration: int = 60,
     ) -> ControllerOutcome:
         run_id = canonical_run_id(run_id)
         workspace_id = canonical_run_id(workspace_id)
@@ -139,6 +345,7 @@ class ControllerService:
                 run_id,
                 expected_revision=run.state.revision,
                 owner_id=invocation_id,
+                duration_seconds=_lease_duration,
             )
         except RunConflictError:
             return self._outcome(
@@ -203,6 +410,25 @@ class ControllerService:
                     self.workspaces.store.read(workspace_id),
                 )
 
+        if (
+            workspace.lifecycle is WorkspaceLifecycle.RECOVERY_REQUIRED
+            and workspace.application_transaction is not None
+        ):
+            try:
+                workspace = self.workspaces.recover_application_transaction(
+                    workspace_id,
+                    expected_revision=workspace.revision,
+                )
+            except (WorkspaceConflictError, WorkspaceServiceError):
+                return self._finish_with_run_lease(
+                    ControllerOutcomeCode.WORKSPACE_RECOVERY_REQUIRED,
+                    invocation_id,
+                    started,
+                    committed,
+                    run,
+                    self.workspaces.store.read(workspace_id),
+                )
+
         try:
             self._validate_controller_checkpoint_classification(run, workspace)
         except WorkspaceServiceError:
@@ -232,6 +458,9 @@ class ControllerService:
                 run, workspace, invocation_id
             )
             reconciliations += classified
+            run, workspace = self._reconcile_application_transaction(
+                run, workspace, invocation_id
+            )
         except (RunServiceError, RunConflictError, WorkspaceServiceError, WorkspaceConflictError):
             return self._finish_with_run_lease(
                 ControllerOutcomeCode.RECONCILIATION_FAILED,
@@ -300,6 +529,7 @@ class ControllerService:
                     workspace_id,
                     expected_revision=workspace.revision,
                     owner_id=invocation_id,
+                    duration_seconds=_lease_duration,
                 )
             except (WorkspaceConflictError, WorkspaceServiceError):
                 return self._finish_with_run_lease(
@@ -339,6 +569,7 @@ class ControllerService:
                     source_identity_sha256=workspace.source_identity.identity_sha256,
                     baseline_checkpoint_id=baseline.checkpoint_id,
                     baseline_tree_fingerprint=baseline.expected_tree_fingerprint,
+                    worker_policy_digest=_worker_policy_digest,
                 )
                 started += 1
             except (RunConflictError, RunServiceError):
@@ -358,7 +589,20 @@ class ControllerService:
                     workspace_id
                 ).resolve(strict=True):
                     raise WorkspaceServiceError("workspace root identity mismatch")
-                result = worker(WorkspaceRootCapability(root))
+                result = (
+                    _production_callback()
+                    if _production_callback is not None
+                    else worker(TestWorkspaceRootCapability(root))
+                )
+            except _ProductionStop as stopped:
+                return self._resolve_production_stop(
+                    stopped.result,
+                    invocation_id,
+                    run_id,
+                    workspace_id,
+                    started,
+                    committed,
+                )
             except Exception:
                 return self._failed_worker_attempt(
                     ControllerOutcomeCode.WORKER_FAILURE,
@@ -370,6 +614,13 @@ class ControllerService:
                     committed,
                 )
             try:
+                if _production_callback is not None:
+                    run = self.runs.store.read(run_id)
+                    workspace = self.workspaces.store.read(workspace_id)
+                    run_lease = run.state.lease
+                    workspace_lease = workspace.lease
+                    if run_lease is None or workspace_lease is None:
+                        raise WorkspaceServiceError("production worker released a success lease")
                 if type(result) is not IterationResult:
                     raise TypeError("worker returned an untyped iteration result")
                 capture = self.workspaces.capture_leased_tree(
@@ -480,6 +731,19 @@ class ControllerService:
                     iteration_sequence=attempt.sequence,
                     resulting_tree_fingerprint=capture.tree_fingerprint,
                 )
+                if _production_callback is not None:
+                    transaction = workspace.application_transaction
+                    if transaction is None:
+                        raise WorkspaceServiceError(
+                            "production commit lacks its application transaction"
+                        )
+                    workspace = self.workspaces.finalize_application_transaction(
+                        workspace_id,
+                        transaction.transaction_id,
+                        expected_revision=workspace.revision,
+                        lease_id=workspace_lease.lease_id,
+                        owner_id=invocation_id,
+                    )
             except (RunConflictError, WorkspaceConflictError):
                 return self._outcome(
                     ControllerOutcomeCode.STALE_REVISION,
@@ -533,21 +797,108 @@ class ControllerService:
             self.workspaces.store.read(workspace_id),
         )
 
+    def _resolve_production_stop(
+        self,
+        result: WorkerIterationResult,
+        invocation_id: str,
+        run_id: str,
+        workspace_id: str,
+        started: int,
+        committed: int,
+    ) -> ControllerOutcome:
+        run = self.runs.store.read(run_id)
+        workspace = self.workspaces.store.read(workspace_id)
+        attempt = run.state.controller_attempt
+        if attempt is None or run.state.lease is None:
+            return self._outcome(
+                ControllerOutcomeCode.RECONCILIATION_FAILED,
+                invocation_id,
+                started,
+                committed,
+                run,
+                workspace,
+            )
+        try:
+            if workspace.lifecycle is WorkspaceLifecycle.RECOVERY_REQUIRED:
+                workspace = self.workspaces.recover_application_transaction(
+                    workspace_id,
+                    expected_revision=workspace.revision,
+                )
+            elif workspace.lifecycle is WorkspaceLifecycle.LEASED:
+                if workspace.lease is None or workspace.lease.owner_id != invocation_id:
+                    raise WorkspaceServiceError("production stop workspace lease changed")
+                capture = self.workspaces.capture_leased_tree(
+                    workspace_id,
+                    lease_id=workspace.lease.lease_id,
+                    owner_id=invocation_id,
+                    baseline_checkpoint_id=attempt.baseline_checkpoint_id,
+                )
+                if capture.tree_fingerprint != attempt.baseline_tree_fingerprint:
+                    raise WorkspaceServiceError("production failure left an unverified changed tree")
+                workspace = self.workspaces.release_lease(
+                    workspace_id,
+                    expected_revision=workspace.revision,
+                    lease_id=workspace.lease.lease_id,
+                    owner_id=invocation_id,
+                )
+            verification = self.workspaces.verify_workspace(workspace_id)
+            if (
+                not verification.valid
+                or verification.observed_fingerprint != attempt.baseline_tree_fingerprint
+            ):
+                raise WorkspaceServiceError("production stop baseline is not verified")
+            safe = self.runs.controller_safe_point(
+                run_id,
+                SafePointRequest(
+                    expected_revision=run.state.revision,
+                    lease_id=run.state.lease.lease_id,
+                    owner_id=invocation_id,
+                    controller_attempt_id=attempt.attempt_id,
+                ),
+            )
+            run, workspace = self._retire_resolved_checkpoint(safe.record, workspace)
+            code = (
+                ControllerOutcomeCode.APPROVAL_REQUIRED
+                if result.outcome is WorkerOutcome.APPROVAL_REQUIRED
+                else ControllerOutcomeCode.WORKER_CONTRACT_VIOLATION
+                if result.outcome is WorkerOutcome.WORKER_CONTRACT_VIOLATION
+                else ControllerOutcomeCode.WORKER_FAILURE
+            )
+            return self._finish_with_run_lease(
+                code,
+                invocation_id,
+                started,
+                committed,
+                run,
+                workspace,
+            )
+        except (RunServiceError, RunConflictError, WorkspaceServiceError, WorkspaceConflictError):
+            return self._outcome(
+                ControllerOutcomeCode.RECONCILIATION_FAILED,
+                invocation_id,
+                started,
+                committed,
+                self.runs.store.read(run_id),
+                self.workspaces.store.read(workspace_id),
+            )
+
     def _binding_error(
         self,
         run_id: str,
         workspace: WorkspaceRecord,
         expected_source_identity_sha256: str,
     ) -> ControllerOutcomeCode | None:
-        if workspace.run_id != run_id or workspace.lifecycle in {
+        invalid_lifecycle = workspace.lifecycle in {
             WorkspaceLifecycle.DISCARDING,
             WorkspaceLifecycle.DISCARDED,
             WorkspaceLifecycle.ABANDONED,
             WorkspaceLifecycle.FAILED,
-            WorkspaceLifecycle.RECOVERY_REQUIRED,
             WorkspaceLifecycle.RESTORING,
             WorkspaceLifecycle.PREPARING,
-        }:
+        }
+        if workspace.lifecycle is WorkspaceLifecycle.RECOVERY_REQUIRED and workspace.application_transaction is None:
+            invalid_lifecycle = True
+        if workspace.run_id != run_id or invalid_lifecycle:
             return ControllerOutcomeCode.INVALID_WORKSPACE_BINDING
         if workspace.source_identity.identity_sha256 != expected_source_identity_sha256:
             return ControllerOutcomeCode.INVALID_WORKSPACE_BINDING
@@ -929,6 +1280,57 @@ class ControllerService:
                 owner_id=owner_id,
             )
         return run, workspace, len(pending)
+
+    def _reconcile_application_transaction(self, run, workspace, owner_id):
+        transaction = workspace.application_transaction
+        if transaction is None:
+            return run, workspace
+        commit = next(
+            (
+                item
+                for item in run.state.controller_commits
+                if item.attempt_id == transaction.attempt_id
+            ),
+            None,
+        )
+        if commit is not None:
+            leased_here = False
+            if workspace.lifecycle is WorkspaceLifecycle.READY:
+                workspace = self.workspaces.acquire_lease(
+                    workspace.workspace_id,
+                    expected_revision=workspace.revision,
+                    owner_id=owner_id,
+                )
+                leased_here = True
+            if workspace.lifecycle is not WorkspaceLifecycle.LEASED or workspace.lease is None:
+                raise WorkspaceServiceError("committed application cannot be finalized")
+            workspace = self.workspaces.finalize_application_transaction(
+                workspace.workspace_id,
+                transaction.transaction_id,
+                expected_revision=workspace.revision,
+                lease_id=workspace.lease.lease_id,
+                owner_id=owner_id,
+            )
+            if leased_here:
+                workspace = self.workspaces.release_lease(
+                    workspace.workspace_id,
+                    expected_revision=workspace.revision,
+                    lease_id=workspace.lease.lease_id,
+                    owner_id=owner_id,
+                )
+            return run, workspace
+        if workspace.lifecycle is WorkspaceLifecycle.READY:
+            workspace = self.workspaces.require_application_recovery(
+                workspace.workspace_id,
+                expected_revision=workspace.revision,
+            )
+        if workspace.lifecycle is WorkspaceLifecycle.RECOVERY_REQUIRED:
+            workspace = self.workspaces.recover_application_transaction(
+                workspace.workspace_id,
+                expected_revision=workspace.revision,
+            )
+            return run, workspace
+        raise WorkspaceServiceError("uncommitted application is not recoverable")
 
     @staticmethod
     def _validate_controller_checkpoint_classification(run, workspace) -> None:

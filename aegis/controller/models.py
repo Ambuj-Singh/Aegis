@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from aegis.runs.models import (
+    ApprovalAction,
     BlockReason,
     CriterionEvaluation,
     FailureCode,
@@ -137,8 +138,10 @@ class IterationResult:
         }
 
 
-class WorkspaceRootCapability:
+class TestWorkspaceRootCapability:
     """A controller-created capability for contained test-worker file mutation."""
+
+    __test__ = False
 
     __slots__ = ("__root",)
 
@@ -199,3 +202,5 @@ class ControllerOutcome:
     iterations_committed: int
     run_revision: int
     workspace_revision: int
+    worker_outcome_code: str | None = None
+    approval_action: ApprovalAction | None = None

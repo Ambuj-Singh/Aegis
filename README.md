@@ -192,8 +192,14 @@ reported as a review failure; an already applied patch remains applied.
 - Synchronous persistent-controller state coordination with explicitly bounded
   invocation, exact workspace binding, pre-charged attempts, deterministic
   checkpoint intents, and crash reconciliation across the separate run and
-  workspace stores. Its injected iteration interface is internal and
-  non-production; no model or execution integration is connected.
+  workspace stores.
+- One explicitly invoked production iteration worker that collects bounded
+  context through a lease-bound disposable-workspace capability, requests one
+  proposal from an explicitly configured loopback-only Ollama provider, parses
+  complete-file-content JSON, generates deterministic diffs, runs bounded
+  Python static checks, applies one crash-recoverable workspace transaction,
+  optionally runs the narrow isolated Python-syntax recipe, and performs a
+  deterministic evidence review before controller checkpoint commitment.
 
 ## Incomplete or deliberately disabled
 
@@ -208,11 +214,12 @@ reported as a review failure; an already applied patch remains applied.
   command, network request, or autonomous action. Workspace creation,
   checkpoint creation, leasing, restore, and recovery are internal APIs in this
   milestone; restore and recovery are deliberately absent from the CLI.
-- The controller has no CLI start/run command and is not an autonomous coding
-  agent. It never invokes a planner, coder, reviewer, validator, shell,
-  subprocess, Git, network, database, browser, credential provider, or package
-  installer. Test workers can mutate only through a capability constructed for
-  the validated disposable workspace tree.
+- The controller has no CLI start/run command and is not a continuous autonomous
+  coding loop. Production integration is service-only and performs one bounded
+  coding iteration. It has no planner call, model retry, model reviewer,
+  remediation loop, project-test execution, Git operation, dependency install,
+  source restoration, external network provider, scheduler, or daemon. The
+  older injected worker remains test-only.
 
 Controller invocations are synchronous and finite: at most 8 iterations, a
 16 KiB canonical iteration result, 64 semantic observations, 2 recovery
@@ -241,6 +248,15 @@ Runtime database files are created only when their corresponding persistence
 features are used. See `ARCHITECTURE.md` for boundaries and storage details.
 Paths default to the current working directory; set `AEGIS_PROJECT_ROOT` to
 select a project explicitly.
+
+The production provider accepts only credential-free `http` endpoints whose
+host is a literal loopback IP address and whose port is explicit. Redirects and
+environment proxies are disabled, request/response bytes are bounded while
+streaming, and the response is synchronously closed before controller leases
+can be released. Validation is separate: its only recipe passes proposed Python
+bytes to an Aegis-owned isolated-interpreter AST helper. It fails closed unless
+POSIX resource limits and a new network namespace can be established. It does
+not run pytest or import workspace modules.
 
 ## Beta safety and limitations
 

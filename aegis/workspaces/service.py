@@ -6,10 +6,16 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import secrets
 import stat
+import subprocess
+import sys
+import signal
+import resource
+from pathlib import PurePosixPath
 from uuid import UUID, uuid4
 
 from aegis.project.safety import reject_symlink_components
@@ -28,6 +34,8 @@ from aegis.workspaces.models import (
     CatalogArchiveStatus,
     DiscardPhase,
     DiscardTransaction,
+    ApplicationPhase,
+    ApplicationTransaction,
     IntegrityStatus,
     ProjectionLimits,
     RestorePhase,
@@ -56,6 +64,15 @@ from aegis.workspaces.models import (
     validate_uuid,
 )
 from aegis.workspaces.snapshot import ProjectionResult, SnapshotBackend, SnapshotManifest
+from aegis.workspaces.snapshot import validate_relative_path, workspace_exclusion
+from aegis.workspaces.capability import (
+    ApplicationResult,
+    CapabilityFile,
+    CapabilityListing,
+    WorkspaceChange,
+    WorkspaceRootCapability,
+    _issue,
+)
 from aegis.workspaces.store import (
     WorkspaceConflictError,
     WorkspaceCorruptionError,
@@ -95,6 +112,8 @@ class WorkspaceService:
         phase_hook: Callable[[RestorePhase], None] | None = None,
         discard_hook: Callable[[str], None] | None = None,
         controller_checkpoint_hook: Callable[[str], None] | None = None,
+        application_hook: Callable[[str], None] | None = None,
+        validation_popen_factory: Callable[..., object] | None = None,
     ) -> None:
         self.store = store or WorkspaceStore()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
@@ -103,6 +122,8 @@ class WorkspaceService:
         self._phase_hook = phase_hook or (lambda phase: None)
         self._discard_hook = discard_hook or (lambda phase: None)
         self._controller_checkpoint_hook = controller_checkpoint_hook or (lambda phase: None)
+        self._application_hook = application_hook or (lambda phase: None)
+        self._validation_popen_factory = validation_popen_factory or subprocess.Popen
 
     def create_workspace(
         self,
@@ -146,6 +167,7 @@ class WorkspaceService:
             lease=None,
             restore_transaction=None,
             discard_transaction=None,
+            application_transaction=None,
             audit=(),
             next_audit_sequence=1,
             retired_controller_checkpoint_archive=RetiredControllerCheckpointArchive(
@@ -615,6 +637,839 @@ class WorkspaceService:
             )
 
         return self.store.mutate(workspace_id, expected_revision, acquire)
+
+    def issue_root_capability(
+        self,
+        workspace_id: str,
+        *,
+        expected_revision: int,
+        lease_id: str,
+        owner_id: str,
+        expected_baseline_fingerprint: str,
+        operation_policy_digest: str,
+        attempt_id: str,
+        baseline_checkpoint_id: str,
+    ) -> WorkspaceRootCapability:
+        validate_sha256(expected_baseline_fingerprint, "capability baseline")
+        validate_sha256(operation_policy_digest, "capability operation policy")
+        validate_uuid(attempt_id, "capability attempt ID")
+        validate_uuid(baseline_checkpoint_id, "capability baseline checkpoint ID")
+        record = self.store.read(workspace_id)
+        if record.revision != expected_revision:
+            raise WorkspaceConflictError("workspace revision changed before capability issue")
+        if record.lifecycle is not WorkspaceLifecycle.LEASED or record.lease is None:
+            raise WorkspaceServiceError("workspace capability requires a lease")
+        if record.lease.lease_id != lease_id or record.lease.owner_id != owner_id:
+            raise WorkspaceServiceError("workspace capability lease identity mismatch")
+        descriptor, runtime = self._checkpoint(record, baseline_checkpoint_id)
+        if (
+            descriptor.expected_tree_fingerprint != expected_baseline_fingerprint
+            or runtime.integrity_status is not IntegrityStatus.VERIFIED
+        ):
+            raise WorkspaceServiceError("workspace capability baseline is not verified")
+        capture = self.capture_leased_tree(
+            workspace_id,
+            lease_id=lease_id,
+            owner_id=owner_id,
+            baseline_checkpoint_id=baseline_checkpoint_id,
+        )
+        if capture.tree_fingerprint != expected_baseline_fingerprint:
+            raise WorkspaceServiceError("workspace capability current tree differs from baseline")
+        return _issue(
+            self,
+            workspace_id=record.workspace_id,
+            run_id=record.run_id,
+            revision=record.revision,
+            lease_id=lease_id,
+            owner_id=owner_id,
+            lease_expiry=record.lease.expires_at_utc,
+            baseline_fingerprint=expected_baseline_fingerprint,
+            policy_digest=operation_policy_digest,
+            attempt_id=attempt_id,
+            baseline_checkpoint_id=baseline_checkpoint_id,
+        )
+
+    def _validate_capability(self, capability: WorkspaceRootCapability) -> tuple[WorkspaceRecord, tuple[object, ...]]:
+        if type(capability) is not WorkspaceRootCapability:
+            raise WorkspaceServiceError("production operation requires an issued capability")
+        binding = capability._binding()
+        (
+            workspace_id, run_id, revision, lease_id, owner_id, lease_expiry,
+            baseline_fingerprint, _policy_digest, _attempt_id, _checkpoint_id,
+        ) = binding
+        record = self.store.read(str(workspace_id))
+        if record.run_id != run_id or record.revision != revision:
+            raise WorkspaceConflictError("workspace capability binding is stale")
+        if record.lifecycle is not WorkspaceLifecycle.LEASED or record.lease is None:
+            raise WorkspaceServiceError("workspace capability lease is unavailable")
+        if (
+            record.lease.lease_id != lease_id
+            or record.lease.owner_id != owner_id
+            or record.lease.expires_at_utc != lease_expiry
+        ):
+            raise WorkspaceServiceError("workspace capability lease changed")
+        now = self._now_datetime(record.created_at_utc)
+        if now >= self._parse_timestamp(str(lease_expiry)):
+            raise WorkspaceServiceError("workspace capability lease has expired")
+        if record.current_tree_fingerprint != baseline_fingerprint:
+            raise WorkspaceServiceError("workspace capability baseline changed")
+        return record, binding
+
+    def capability_list_files(
+        self,
+        capability: WorkspaceRootCapability,
+        *,
+        maximum: int,
+    ) -> CapabilityListing:
+        if isinstance(maximum, bool) or not isinstance(maximum, int) or not 1 <= maximum <= 1_000:
+            raise WorkspaceValidationError("capability listing limit is invalid")
+        record, binding = self._validate_capability(capability)
+        root_path = self.store.tree_directory(record.workspace_id)
+        root_fd = os.open(root_path, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+        files: list[CapabilityFile] = []
+        omitted_excluded = omitted_hidden = omitted_non_regular = 0
+        truncated = False
+        try:
+            root_state = os.fstat(root_fd)
+
+            def walk(directory_fd: int, parent: PurePosixPath) -> None:
+                nonlocal omitted_excluded, omitted_hidden, omitted_non_regular, truncated
+                for name in sorted(os.listdir(directory_fd), key=lambda value: value.encode("utf-8")):
+                    if len(files) >= maximum:
+                        truncated = True
+                        return
+                    if name.startswith("."):
+                        omitted_hidden += 1
+                        continue
+                    state = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    is_directory = stat.S_ISDIR(state.st_mode)
+                    if workspace_exclusion(name, is_directory, parent) is not None:
+                        omitted_excluded += 1
+                        continue
+                    relative = parent / name
+                    if state.st_dev != root_state.st_dev:
+                        omitted_non_regular += 1
+                        continue
+                    if is_directory:
+                        child = os.open(
+                            name,
+                            os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+                            dir_fd=directory_fd,
+                        )
+                        try:
+                            walk(child, relative)
+                        finally:
+                            os.close(child)
+                        if truncated:
+                            return
+                        continue
+                    if (
+                        not stat.S_ISREG(state.st_mode)
+                        or state.st_nlink != 1
+                        or (state.st_size and state.st_blocks * 512 < state.st_size)
+                    ):
+                        omitted_non_regular += 1
+                        continue
+                    files.append(CapabilityFile(relative.as_posix(), state.st_size))
+
+            walk(root_fd, PurePosixPath())
+        finally:
+            os.close(root_fd)
+        self._validate_capability(capability)
+        return CapabilityListing(
+            tuple(files), omitted_excluded, omitted_hidden, omitted_non_regular, truncated
+        )
+
+    def capability_read_text(
+        self,
+        capability: WorkspaceRootCapability,
+        relative_path: str,
+        *,
+        maximum_bytes: int,
+    ) -> tuple[str, bool, str]:
+        if not 1 <= maximum_bytes <= 64 * 1024:
+            raise WorkspaceValidationError("capability read limit is invalid")
+        record, _ = self._validate_capability(capability)
+        parent_fd, leaf, root_device = self._open_capability_parent(record, relative_path)
+        descriptor = -1
+        try:
+            descriptor = os.open(leaf, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+            before = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or before.st_dev != root_device
+                or before.st_nlink != 1
+                or (before.st_size and before.st_blocks * 512 < before.st_size)
+            ):
+                raise WorkspaceServiceError("capability target is not a supported regular file")
+            data = bytearray()
+            digest = hashlib.sha256()
+            truncated = False
+            while True:
+                chunk = os.read(descriptor, 8192)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                if len(data) < maximum_bytes:
+                    data.extend(chunk[: maximum_bytes - len(data)])
+                if len(data) >= maximum_bytes and len(data) < before.st_size:
+                    truncated = True
+            after = os.fstat(descriptor)
+            if self._file_identity(before) != self._file_identity(after):
+                raise WorkspaceServiceError("capability file changed during read")
+            text = bytes(data).decode("utf-8", errors="strict")
+            return text, truncated, digest.hexdigest()
+        except UnicodeDecodeError as exc:
+            raise WorkspaceServiceError("capability file is not strict UTF-8") from exc
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            os.close(parent_fd)
+
+    def capability_inspect_target(
+        self,
+        capability: WorkspaceRootCapability,
+        relative_path: str,
+        operation: str,
+    ) -> tuple[bool, str | None, int]:
+        record, _ = self._validate_capability(capability)
+        self._validate_operation_path(relative_path)
+        parent_fd, leaf, root_device = self._open_capability_parent(record, relative_path)
+        descriptor = -1
+        try:
+            try:
+                descriptor = os.open(leaf, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+            except FileNotFoundError:
+                if operation != "create":
+                    raise WorkspaceServiceError("proposal target does not exist")
+                return False, None, 0
+            if operation == "create":
+                raise WorkspaceServiceError("create target already exists")
+            if operation not in {"modify", "delete"}:
+                raise WorkspaceServiceError("proposal operation is unsupported")
+            state = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(state.st_mode)
+                or state.st_dev != root_device
+                or state.st_nlink != 1
+                or (state.st_size and state.st_blocks * 512 < state.st_size)
+            ):
+                raise WorkspaceServiceError("proposal target is not a supported regular file")
+            digest = hashlib.sha256()
+            while chunk := os.read(descriptor, 8192):
+                digest.update(chunk)
+            return True, digest.hexdigest(), state.st_size
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            os.close(parent_fd)
+
+    @staticmethod
+    def _file_identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
+        return (value.st_dev, value.st_ino, value.st_mode, value.st_size, value.st_mtime_ns)
+
+    @staticmethod
+    def _directory_identity(value: os.stat_result) -> tuple[int, int, int]:
+        return (value.st_dev, value.st_ino, stat.S_IFMT(value.st_mode))
+
+    def _open_capability_parent(
+        self,
+        record: WorkspaceRecord,
+        relative_path: str,
+    ) -> tuple[int, str, int]:
+        normalized = validate_relative_path(relative_path)
+        parts = PurePosixPath(normalized).parts
+        root_fd = os.open(
+            self.store.tree_directory(record.workspace_id),
+            os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+        )
+        root_device = os.fstat(root_fd).st_dev
+        current = root_fd
+        try:
+            for part in parts[:-1]:
+                child = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=current,
+                )
+                state = os.fstat(child)
+                if state.st_dev != root_device:
+                    os.close(child)
+                    raise WorkspaceServiceError("capability path crosses a mount")
+                os.close(current)
+                current = child
+            return current, parts[-1], root_device
+        except BaseException:
+            os.close(current)
+            raise
+
+    @staticmethod
+    def _validate_operation_path(relative_path: str) -> None:
+        normalized = validate_relative_path(relative_path)
+        parent = PurePosixPath()
+        parts = PurePosixPath(normalized).parts
+        for index, name in enumerate(parts):
+            if name.startswith("."):
+                raise WorkspaceServiceError("hidden proposal targets are excluded")
+            is_directory = index < len(parts) - 1
+            if workspace_exclusion(name, is_directory, parent) is not None:
+                raise WorkspaceServiceError("proposal target is excluded by workspace policy")
+            parent /= name
+
+    def capability_apply(
+        self,
+        capability: WorkspaceRootCapability,
+        changes: tuple[WorkspaceChange, ...],
+        *,
+        proposal_digest: str,
+    ) -> tuple[ApplicationResult, int]:
+        validate_sha256(proposal_digest, "application proposal digest")
+        if type(changes) is not tuple or not 1 <= len(changes) <= 10:
+            raise WorkspaceValidationError("application change count is invalid")
+        record, binding = self._validate_capability(capability)
+        (
+            _workspace_id, _run_id, _revision, lease_id, owner_id, _expiry,
+            baseline_fingerprint, policy_digest, attempt_id, baseline_checkpoint_id,
+        ) = binding
+        if record.application_transaction is not None:
+            raise WorkspaceServiceError("workspace already has an application transaction")
+        logical_bytes = 0
+        rollback_bytes = 0
+        seen: set[str] = set()
+        for change in changes:
+            if type(change) is not WorkspaceChange:
+                raise WorkspaceValidationError("application change must be typed")
+            self._validate_operation_path(change.path)
+            if change.path in seen:
+                raise WorkspaceValidationError("application target is duplicated")
+            seen.add(change.path)
+            exists, digest, size = self.capability_inspect_target(
+                capability, change.path, change.operation
+            )
+            if change.operation in {"modify", "delete"}:
+                if not exists or digest != change.expected_preimage_sha256:
+                    raise WorkspaceConflictError("application preimage changed")
+                rollback_bytes += size
+            elif change.operation == "create":
+                if exists or change.expected_preimage_sha256 is not None:
+                    raise WorkspaceConflictError("application create preimage is invalid")
+            else:
+                raise WorkspaceValidationError("application operation is invalid")
+            if change.operation in {"create", "modify"}:
+                if not isinstance(change.content, bytes):
+                    raise WorkspaceValidationError("application content is missing")
+                logical_bytes += len(change.content)
+            elif change.content is not None:
+                raise WorkspaceValidationError("delete application content must be absent")
+        if logical_bytes > 192 * 1024:
+            raise WorkspaceValidationError("application logical byte limit exceeded")
+        transaction_id = str(self._uuid_factory())
+        staging_name = f"application-{transaction_id}"
+        transaction = ApplicationTransaction(
+            transaction_id=transaction_id,
+            attempt_id=str(attempt_id),
+            baseline_checkpoint_id=str(baseline_checkpoint_id),
+            baseline_tree_fingerprint=str(baseline_fingerprint),
+            worker_policy_digest=str(policy_digest),
+            proposal_digest=proposal_digest,
+            phase=ApplicationPhase.PREIMAGES_CAPTURED,
+            staging_name=staging_name,
+            logical_written_bytes=logical_bytes,
+            physical_written_bytes=0,
+            rollback_reserved_bytes=rollback_bytes,
+            changed_path_digests=tuple(
+                hashlib.sha256(item.encode("utf-8")).hexdigest() for item in sorted(seen)
+            ),
+        )
+
+        def begin(value: WorkspaceRecord) -> WorkspaceRecord:
+            if value.revision != record.revision:
+                raise WorkspaceConflictError("workspace changed before application")
+            if value.application_transaction is not None:
+                raise WorkspaceServiceError("workspace application transaction appeared")
+            if value.lease is None or value.lease.lease_id != lease_id or value.lease.owner_id != owner_id:
+                raise WorkspaceServiceError("workspace application lease changed")
+            return replace(
+                value,
+                revision=value.revision + 1,
+                application_transaction=transaction,
+                reserved_bytes=self._checked_reservation(
+                    value.reserved_bytes + logical_bytes
+                ),
+            )
+
+        record = self.store.mutate(record.workspace_id, record.revision, begin)
+        self._application_hook("preimages_captured")
+        application_dir = self.store.application_directory(record.workspace_id, staging_name)
+
+        def advance(phase: ApplicationPhase, *, physical: int | None = None) -> None:
+            nonlocal record
+
+            def update(value: WorkspaceRecord) -> WorkspaceRecord:
+                active = value.application_transaction
+                if active is None or active.transaction_id != transaction_id:
+                    raise WorkspaceServiceError("application transaction identity changed")
+                return replace(
+                    value,
+                    revision=value.revision + 1,
+                    application_transaction=replace(
+                        active,
+                        phase=phase,
+                        physical_written_bytes=(
+                            active.physical_written_bytes if physical is None else physical
+                        ),
+                    ),
+                )
+
+            record = self.store.mutate(record.workspace_id, record.revision, update)
+
+        physical = 0
+        try:
+            application_dir.mkdir(mode=0o700)
+            application_fd = os.open(
+                application_dir,
+                os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+            )
+            try:
+                for index, change in enumerate(changes):
+                    if change.content is None:
+                        continue
+                    name = f"write-{index:02d}"
+                    descriptor = os.open(
+                        name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                        dir_fd=application_fd,
+                    )
+                    try:
+                        view = memoryview(change.content)
+                        while view:
+                            count = os.write(descriptor, view)
+                            if count <= 0:
+                                raise WorkspaceServiceError("staged application write made no progress")
+                            physical += count
+                            view = view[count:]
+                        os.fsync(descriptor)
+                    finally:
+                        os.close(descriptor)
+                os.fsync(application_fd)
+                advance(ApplicationPhase.STAGING_COMPLETE, physical=physical)
+                self._application_hook("staging_complete")
+                advance(ApplicationPhase.INSTALL_STARTED)
+                for index, change in enumerate(changes):
+                    if change.operation == "delete":
+                        continue
+                    parent_fd, leaf, root_device = self._open_capability_parent(record, change.path)
+                    try:
+                        parent_before = os.fstat(parent_fd)
+                        target_mode = 0o644
+                        if change.operation == "modify":
+                            target = os.open(
+                                leaf,
+                                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                                dir_fd=parent_fd,
+                            )
+                            try:
+                                state = os.fstat(target)
+                                if (
+                                    not stat.S_ISREG(state.st_mode)
+                                    or state.st_dev != root_device
+                                    or state.st_nlink != 1
+                                ):
+                                    raise WorkspaceServiceError("modify target became unsafe")
+                                digest = hashlib.sha256()
+                                while chunk := os.read(target, 8192):
+                                    digest.update(chunk)
+                                if digest.hexdigest() != change.expected_preimage_sha256:
+                                    raise WorkspaceConflictError("modify target preimage changed")
+                                target_mode = stat.S_IMODE(state.st_mode)
+                            finally:
+                                os.close(target)
+                        else:
+                            try:
+                                os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                pass
+                            else:
+                                raise WorkspaceConflictError("create target appeared")
+                        staged_name = f"write-{index:02d}"
+                        staged_fd = os.open(
+                            staged_name,
+                            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                            dir_fd=application_fd,
+                        )
+                        try:
+                            os.fchmod(staged_fd, target_mode)
+                            os.fsync(staged_fd)
+                        finally:
+                            os.close(staged_fd)
+                        os.replace(
+                            staged_name,
+                            leaf,
+                            src_dir_fd=application_fd,
+                            dst_dir_fd=parent_fd,
+                        )
+                        self._application_hook("write_installed")
+                        os.fsync(parent_fd)
+                        if self._directory_identity(parent_before) != self._directory_identity(os.fstat(parent_fd)):
+                            raise WorkspaceServiceError("application parent directory changed")
+                    finally:
+                        os.close(parent_fd)
+                advance(ApplicationPhase.WRITES_INSTALLED)
+                for change in changes:
+                    if change.operation != "delete":
+                        continue
+                    parent_fd, leaf, root_device = self._open_capability_parent(record, change.path)
+                    try:
+                        target = os.open(
+                            leaf,
+                            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                            dir_fd=parent_fd,
+                        )
+                        try:
+                            state = os.fstat(target)
+                            digest = hashlib.sha256()
+                            while chunk := os.read(target, 8192):
+                                digest.update(chunk)
+                            if (
+                                not stat.S_ISREG(state.st_mode)
+                                or state.st_dev != root_device
+                                or state.st_nlink != 1
+                                or digest.hexdigest() != change.expected_preimage_sha256
+                            ):
+                                raise WorkspaceConflictError("delete target preimage changed")
+                        finally:
+                            os.close(target)
+                        os.unlink(leaf, dir_fd=parent_fd)
+                        os.fsync(parent_fd)
+                    finally:
+                        os.close(parent_fd)
+                advance(ApplicationPhase.DELETES_APPLIED)
+                self._application_hook("deletes_applied")
+            finally:
+                os.close(application_fd)
+            capture = self.capture_leased_tree(
+                record.workspace_id,
+                lease_id=str(lease_id),
+                owner_id=str(owner_id),
+                baseline_checkpoint_id=str(baseline_checkpoint_id),
+            )
+            advance(ApplicationPhase.APPLICATION_VERIFIED, physical=physical)
+            self._application_hook("application_verified")
+            return (
+                ApplicationResult(
+                    transaction_id,
+                    logical_bytes,
+                    physical,
+                    capture.tree_fingerprint,
+                ),
+                record.revision,
+            )
+        except Exception:
+            try:
+                advance(ApplicationPhase.RECOVERY_REQUIRED, physical=physical)
+
+                def recovery(value: WorkspaceRecord) -> WorkspaceRecord:
+                    return replace(
+                        value,
+                        revision=value.revision + 1,
+                        lifecycle=WorkspaceLifecycle.RECOVERY_REQUIRED,
+                        lease=None,
+                    )
+
+                record = self.store.mutate(record.workspace_id, record.revision, recovery)
+            except Exception:
+                pass
+            raise
+
+    def capability_rollback(self, capability: WorkspaceRootCapability) -> int:
+        record, binding = self._validate_capability(capability)
+        transaction = record.application_transaction
+        if transaction is None or transaction.phase is not ApplicationPhase.APPLICATION_VERIFIED:
+            raise WorkspaceServiceError("verified application transaction is unavailable")
+        lease_id, owner_id = str(binding[3]), str(binding[4])
+
+        def mark(value: WorkspaceRecord) -> WorkspaceRecord:
+            active = value.application_transaction
+            if active is None or active.transaction_id != transaction.transaction_id:
+                raise WorkspaceServiceError("application transaction identity changed")
+            return replace(
+                value,
+                revision=value.revision + 1,
+                application_transaction=replace(active, phase=ApplicationPhase.ROLLBACK_STARTED),
+            )
+
+        record = self.store.mutate(record.workspace_id, record.revision, mark)
+        observed = SnapshotBackend(record.limits).project(
+            self.store.tree_directory(record.workspace_id)
+        ).manifest.tree_fingerprint
+        record = self.release_lease(
+            record.workspace_id,
+            expected_revision=record.revision,
+            lease_id=lease_id,
+            owner_id=owner_id,
+        )
+        restored = self.restore_workspace(
+            record.workspace_id,
+            transaction.baseline_checkpoint_id,
+            expected_revision=record.revision,
+            expected_current_fingerprint=observed,
+        ).record
+        self._application_hook("rollback_data_restored")
+
+        def verified(value: WorkspaceRecord) -> WorkspaceRecord:
+            active = value.application_transaction
+            if active is None or active.transaction_id != transaction.transaction_id:
+                raise WorkspaceServiceError("rollback application evidence disappeared")
+            if value.current_tree_fingerprint != transaction.baseline_tree_fingerprint:
+                raise WorkspaceServiceError("rollback baseline verification failed")
+            return replace(
+                value,
+                revision=value.revision + 1,
+                application_transaction=replace(active, phase=ApplicationPhase.ROLLBACK_VERIFIED),
+            )
+
+        restored = self.store.mutate(restored.workspace_id, restored.revision, verified)
+
+        def clear(value: WorkspaceRecord) -> WorkspaceRecord:
+            active = value.application_transaction
+            if active is None:
+                raise WorkspaceServiceError("rollback reservation evidence disappeared")
+            return replace(
+                value,
+                revision=value.revision + 1,
+                reserved_bytes=value.reserved_bytes - active.logical_written_bytes,
+                application_transaction=None,
+            )
+
+        restored = self.store.mutate(restored.workspace_id, restored.revision, clear)
+        self.store._delete_owned_tree_path(
+            self.store.application_directory(restored.workspace_id, transaction.staging_name)
+        )
+        return restored.revision
+
+    def finalize_application_transaction(
+        self,
+        workspace_id: str,
+        transaction_id: str,
+        *,
+        expected_revision: int,
+        lease_id: str,
+        owner_id: str,
+    ) -> WorkspaceRecord:
+        validate_uuid(transaction_id, "application transaction ID")
+
+        def finalize(value: WorkspaceRecord) -> WorkspaceRecord:
+            active = value.application_transaction
+            if active is None or active.transaction_id != transaction_id:
+                raise WorkspaceServiceError("application transaction identity mismatch")
+            if active.phase is not ApplicationPhase.APPLICATION_VERIFIED:
+                raise WorkspaceServiceError("application transaction is not verified")
+            if value.lease is None or value.lease.lease_id != lease_id or value.lease.owner_id != owner_id:
+                raise WorkspaceServiceError("application finalization lease mismatch")
+            return replace(
+                value,
+                revision=value.revision + 1,
+                reserved_bytes=value.reserved_bytes - active.logical_written_bytes,
+                application_transaction=None,
+            )
+
+        before = self.store.read(workspace_id)
+        active = before.application_transaction
+        record = self.store.mutate(workspace_id, expected_revision, finalize)
+        if active is not None:
+            self.store._delete_owned_tree_path(
+                self.store.application_directory(workspace_id, active.staging_name)
+            )
+        return record
+
+    def capability_validate_python_syntax(
+        self,
+        capability: WorkspaceRootCapability,
+        files: tuple[tuple[str, bytes], ...],
+        *,
+        timeout_seconds: int,
+    ) -> tuple[str, int, bool]:
+        self._validate_capability(capability)
+        if not 1 <= timeout_seconds <= 30:
+            raise WorkspaceValidationError("syntax validation timeout is invalid")
+        if type(files) is not tuple or not 1 <= len(files) <= 10:
+            raise WorkspaceValidationError("syntax validation file count is invalid")
+        payload_files: list[dict[str, str]] = []
+        total = 0
+        for item in files:
+            if type(item) is not tuple or len(item) != 2:
+                raise WorkspaceValidationError("syntax validation file is malformed")
+            path, content = item
+            validate_relative_path(path, maximum=512)
+            if not path.casefold().endswith(".py") or not isinstance(content, bytes):
+                raise WorkspaceValidationError("syntax validation accepts Python bytes only")
+            total += len(content)
+            if len(content) > 64 * 1024 or total > 192 * 1024:
+                raise WorkspaceValidationError("syntax validation content exceeds its limit")
+            try:
+                text = content.decode("utf-8", errors="strict")
+            except UnicodeError as exc:
+                raise WorkspaceValidationError("syntax validation input is not UTF-8") from exc
+            payload_files.append({"content": text, "path": path})
+        if not (
+            hasattr(os, "unshare")
+            and hasattr(os, "CLONE_NEWNET")
+            and all(
+                hasattr(resource, name)
+                for name in ("RLIMIT_CPU", "RLIMIT_AS", "RLIMIT_FSIZE", "RLIMIT_NOFILE", "RLIMIT_NPROC")
+            )
+        ):
+            raise WorkspaceServiceError("validation isolation controls are unavailable")
+        interpreter = Path(os.path.realpath(sys.executable))
+        state = interpreter.stat()
+        if not interpreter.is_absolute() or not stat.S_ISREG(state.st_mode):
+            raise WorkspaceServiceError("trusted validation interpreter is unavailable")
+        helper = (
+            "import ast,json,sys\n"
+            "data=json.loads(sys.stdin.buffer.read())\n"
+            "errors=[]\n"
+            "for item in data['files']:\n"
+            " try: compile(item['content'],item['path'],'exec',ast.PyCF_ONLY_AST,dont_inherit=True)\n"
+            " except (SyntaxError,ValueError,TypeError) as exc: errors.append({'path':item['path'],'code':'syntax_error'})\n"
+            "sys.stdout.write(json.dumps({'errors':errors},sort_keys=True,separators=(',',':')))\n"
+        )
+        payload = json.dumps(
+            {"files": payload_files}, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        ).encode("utf-8")
+
+        def isolate() -> None:
+            os.unshare(os.CLONE_NEWNET)
+            resource.setrlimit(resource.RLIMIT_CPU, (timeout_seconds, timeout_seconds))
+            resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1 * 1024 * 1024, 1 * 1024 * 1024))
+            resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
+            resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
+
+        environment = {
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "PYTHONHASHSEED": "0",
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        process = None
+        try:
+            process = self._validation_popen_factory(
+                [str(interpreter), "-I", "-S", "-B", "-c", helper],
+                cwd=self.store.tree_directory(str(capability._binding()[0])),
+                env=environment,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
+                start_new_session=True,
+                preexec_fn=isolate,
+            )
+            stdout, stderr = process.communicate(input=payload, timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            if process is not None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=2)
+            return "timed_out", 0, False
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WorkspaceServiceError("validation process isolation failed") from exc
+        output = stdout + stderr
+        truncated = len(output) > 8 * 1024
+        output = output[: 8 * 1024]
+        if process.returncode != 0:
+            result = "failed"
+        else:
+            try:
+                decoded = json.loads(stdout)
+                result = "passed" if decoded == {"errors": []} else "failed"
+            except (json.JSONDecodeError, UnicodeError):
+                result = "failed"
+        self._validate_capability(capability)
+        return result, len(output), truncated
+
+    def recover_application_transaction(
+        self,
+        workspace_id: str,
+        *,
+        expected_revision: int,
+    ) -> WorkspaceRecord:
+        """Restore the immutable baseline for one interrupted application."""
+
+        record = self.store.read(workspace_id)
+        transaction = record.application_transaction
+        if record.revision != expected_revision:
+            raise WorkspaceConflictError("workspace changed before application recovery")
+        if (
+            record.lifecycle is not WorkspaceLifecycle.RECOVERY_REQUIRED
+            or record.lease is not None
+            or transaction is None
+        ):
+            raise WorkspaceServiceError("workspace has no recoverable application transaction")
+        observed = SnapshotBackend(record.limits).project(
+            self.store.tree_directory(workspace_id)
+        ).manifest.tree_fingerprint
+
+        def ready(value: WorkspaceRecord) -> WorkspaceRecord:
+            active = value.application_transaction
+            if active is None or active.transaction_id != transaction.transaction_id:
+                raise WorkspaceServiceError("application recovery identity changed")
+            return replace(
+                value,
+                revision=value.revision + 1,
+                lifecycle=WorkspaceLifecycle.READY,
+                application_transaction=replace(active, phase=ApplicationPhase.ROLLBACK_STARTED),
+            )
+
+        record = self.store.mutate(workspace_id, record.revision, ready)
+        restored = self.restore_workspace(
+            workspace_id,
+            transaction.baseline_checkpoint_id,
+            expected_revision=record.revision,
+            expected_current_fingerprint=observed,
+        ).record
+        if restored.current_tree_fingerprint != transaction.baseline_tree_fingerprint:
+            raise WorkspaceServiceError("application recovery baseline verification failed")
+
+        def clear(value: WorkspaceRecord) -> WorkspaceRecord:
+            active = value.application_transaction
+            if active is None:
+                raise WorkspaceServiceError("application recovery reservation disappeared")
+            return replace(
+                value,
+                revision=value.revision + 1,
+                reserved_bytes=value.reserved_bytes - active.logical_written_bytes,
+                application_transaction=None,
+            )
+
+        restored = self.store.mutate(workspace_id, restored.revision, clear)
+        self.store._delete_owned_tree_path(
+            self.store.application_directory(workspace_id, transaction.staging_name)
+        )
+        return restored
+
+    def require_application_recovery(
+        self,
+        workspace_id: str,
+        *,
+        expected_revision: int,
+    ) -> WorkspaceRecord:
+        def mark(value: WorkspaceRecord) -> WorkspaceRecord:
+            if value.lifecycle is not WorkspaceLifecycle.READY or value.lease is not None:
+                raise WorkspaceServiceError("application recovery requires a ready workspace")
+            if value.application_transaction is None:
+                raise WorkspaceServiceError("application recovery transaction is absent")
+            return replace(
+                value,
+                revision=value.revision + 1,
+                lifecycle=WorkspaceLifecycle.RECOVERY_REQUIRED,
+                application_transaction=replace(
+                    value.application_transaction,
+                    phase=ApplicationPhase.RECOVERY_REQUIRED,
+                ),
+            )
+
+        return self.store.mutate(workspace_id, expected_revision, mark)
 
     def release_lease(
         self,

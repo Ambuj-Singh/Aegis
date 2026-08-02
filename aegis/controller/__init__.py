@@ -9,7 +9,7 @@ from aegis.controller.models import (
     ControllerOutcome,
     ControllerOutcomeCode,
     IterationResult,
-    WorkspaceRootCapability,
+    TestWorkspaceRootCapability,
 )
 from aegis.controller.service import ControllerService
 
@@ -23,5 +23,5 @@ __all__ = [
     "MAX_RECONCILIATION_OPERATIONS_PER_INVOCATION",
     "MAX_RECOVERY_ATTEMPTS_PER_INVOCATION",
     "MAX_SEMANTIC_OBSERVATIONS",
-    "WorkspaceRootCapability",
+    "TestWorkspaceRootCapability",
 ]
