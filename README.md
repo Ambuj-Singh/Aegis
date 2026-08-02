@@ -39,6 +39,14 @@ aegis run approvals RUN_ID
 aegis run approve RUN_ID REQUEST_ID --if-revision REVISION
 aegis run reject RUN_ID REQUEST_ID --if-revision REVISION
 aegis run cancel RUN_ID
+aegis workspace list
+aegis workspace list --include-discarded
+aegis workspace status WORKSPACE_ID
+aegis workspace verify WORKSPACE_ID
+aegis workspace discard WORKSPACE_ID --if-revision REVISION
+aegis checkpoint list WORKSPACE_ID
+aegis checkpoint status WORKSPACE_ID CHECKPOINT_ID
+aegis checkpoint verify WORKSPACE_ID CHECKPOINT_ID
 python -m aegis.cli --help
 pytest
 ```
@@ -64,7 +72,10 @@ locations are derived from `AEGIS_PROJECT_ROOT`: `aegis.db` stores chat history
 and `data/project_index.db` stores the separate project index. Informational
 imports and help/version commands do not create either database.
 
-Bounded run-control records use an independent JSON store outside the project.
+Bounded run-control records and disposable-workspace metadata use independent,
+checksummed JSON records outside the project. Workspace payloads and immutable
+checkpoints live under the same configured state root but remain separate from
+the run records and both SQLite databases.
 An absolute `AEGIS_RUN_STATE_ROOT` takes precedence. Otherwise an absolute,
 control-character-free `XDG_STATE_HOME` selects `$XDG_STATE_HOME/aegis`;
 invalid or relative XDG values fall back to `~/.local/state/aegis`. A relative
@@ -171,6 +182,13 @@ reported as a review failure; an already applied patch remains applied.
   controller safe point.
 - Domain-neutral, expiring, exact-action approval control records with
   confirmation-gated CLI resolution and single-use typed consumption.
+- A POSIX-only disposable-workspace foundation with descriptor-relative source
+  projection, immutable origin/internal checkpoints, exact fingerprints,
+  aggregate storage reservations, leases, crash-recoverable internal restore,
+  and typed receipts for separately recorded run audit events.
+- Read-only, redacted workspace/checkpoint list, status, and verify commands,
+  plus confirmation-gated discard. Checkpoint addressing always includes the
+  owning workspace ID.
 
 ## Incomplete or deliberately disabled
 
@@ -181,9 +199,10 @@ reported as a review failure; an already applied patch remains applied.
 - Vision input, Discord, browser/Git integrations, autonomous remediation,
   additional specialist agents, memory agents, and skill execution are not
   implemented.
-- Run records do not start a worker, scheduler, daemon, model, command, network
-  request, or autonomous action. Controller operations are not exposed through
-  the CLI.
+- Run and workspace records do not start a worker, scheduler, daemon, model,
+  command, network request, or autonomous action. Workspace creation,
+  checkpoint creation, leasing, restore, and recovery are internal APIs in this
+  milestone; restore and recovery are deliberately absent from the CLI.
 
 Run records are not secret storage. Do not put credentials, tokens, private
 keys, or other secrets in goals, scope locators, criterion descriptions, or
@@ -212,6 +231,35 @@ filesystem primitives and fails closed when they are unavailable. Its payload
 SHA-256 detects accidental corruption; it is not authentication or tamper
 resistance against another process with state-directory write access. A lease
 coordinates trusted controllers but is not an authentication credential.
+
+Disposable workspace projection uses a distinct, versioned policy rather than
+the source-retrieval context policy. It excludes Git metadata, generated/build
+directories, virtual environments, dependency trees, databases, binary build
+artifacts, and credential-like paths by name; every skipped entry is recorded
+in bounded manifest metadata. This is not content-based secret detection.
+Symlinks, hardlinks, sparse files, mount crossings, special files, unsupported
+xattrs/ACLs, non-UTF-8 paths, and control-character paths fail closed.
+
+Exact workspace limits are 128 active records, 128 recent discarded records,
+32 checkpoints per workspace, 5,000 projected files, 2,000 projected
+directories, 16 MiB per file, 256 MiB per projection, 4 MiB per manifest, 2 MiB
+per workspace metadata record, 4 KiB per catalog record, 2 KiB per archived
+summary, and 2 GiB of
+aggregate reserved workspace/checkpoint capacity. Creation reserves origin,
+writable, staging, and rollback capacity before copying. A crash-retained
+preparation keeps its visible reservation until explicit inspection and
+discard. Snapshot exactness covers relative UTF-8 paths, entry type, supported
+permission mode, size, SHA-256 content, and modification time. It excludes
+atime, ctime, inode, UID/GID, ACLs, and extended attributes. Source reads may
+change atime under the host filesystem policy.
+
+Default workspace listing shows active records only. `--include-discarded`
+adds the bounded recent discarded window and the archived discarded count and
+cumulative SHA-256. On the 129th completed discard, the oldest safe historical
+summary is folded into `AEGIS-WORKSPACE-CATALOG-ARCHIVE-V1` and its individual
+record is removed only after the archive update is durable. Interrupted discard
+or compaction work remains explicit and requires an internal recovery call;
+list and status never repair it.
 
 Release history is recorded in [CHANGELOG.md](CHANGELOG.md). Run
 `scripts/beta_check.sh` for the temporary-only release verification workflow.

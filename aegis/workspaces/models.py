@@ -1,0 +1,622 @@
+"""Bounded models for disposable workspaces and immutable checkpoints."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+import hashlib
+import re
+from typing import Any
+from uuid import UUID
+
+
+FORMAT_VERSION = 1
+WORKSPACE_POLICY_VERSION = 1
+TREE_FINGERPRINT_DOMAIN = b"AEGIS-WORKSPACE-TREE-V1\x00"
+OPERATION_FINGERPRINT_DOMAIN = b"AEGIS-WORKSPACE-OPERATION-V1\x00"
+CATALOG_ARCHIVE_DOMAIN = b"AEGIS-WORKSPACE-CATALOG-ARCHIVE-V1\x00"
+CATALOG_ARCHIVE_INITIAL_HEX = hashlib.sha256(CATALOG_ARCHIVE_DOMAIN).hexdigest()
+
+MAX_WORKSPACES = 128
+MAX_RECENT_DISCARDED_WORKSPACES = 128
+MAX_CHECKPOINTS_PER_WORKSPACE = 32
+MAX_PROJECTED_FILES = 5_000
+MAX_PROJECTED_DIRECTORIES = 2_000
+MAX_FILE_BYTES = 16 * 1024 * 1024
+MAX_PROJECTION_BYTES = 256 * 1024 * 1024
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_METADATA_RECORD_BYTES = 2 * 1024 * 1024
+MAX_AGGREGATE_RESERVED_BYTES = 2 * 1024 * 1024 * 1024
+MAX_PATH_BYTES = 1_024
+MAX_EXCLUDED_ENTRIES = 2_048
+MAX_EXCLUDED_PATH_BYTES = 1_024
+MAX_LIST_LIMIT = 200
+DEFAULT_LIST_LIMIT = 50
+MAX_SCAN_ENTRIES = 10_000
+MAX_AUDIT_EVENTS = 128
+MAX_CATALOG_RECORD_BYTES = 4 * 1024
+MAX_CATALOG_ARCHIVE_SUMMARY_BYTES = 2 * 1024
+MAX_SAFE_METADATA_FIELDS = 16
+MAX_SAFE_METADATA_KEY_BYTES = 64
+MAX_SAFE_METADATA_VALUE_BYTES = 256
+
+_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_UTC_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+
+
+class WorkspaceError(RuntimeError):
+    """A workspace operation violates a safety or lifecycle invariant."""
+
+
+class WorkspaceValidationError(ValueError):
+    """Workspace metadata is malformed or exceeds a fixed bound."""
+
+
+class WorkspaceLifecycle(StrEnum):
+    PREPARING = "preparing"
+    READY = "ready"
+    LEASED = "leased"
+    RESTORING = "restoring"
+    RECOVERY_REQUIRED = "recovery_required"
+    FAILED = "failed"
+    ABANDONED = "abandoned"
+    DISCARDING = "discarding"
+    DISCARDED = "discarded"
+
+
+class CheckpointKind(StrEnum):
+    ORIGIN = "origin"
+    INTERNAL = "internal"
+
+
+class CheckpointLifecycle(StrEnum):
+    PREPARING = "preparing"
+    FINALIZED = "finalized"
+    FAILED = "failed"
+    PAYLOAD_DISCARDED = "payload_discarded"
+
+
+class RestoreStatus(StrEnum):
+    NOT_REQUESTED = "not_requested"
+    REQUESTED = "requested"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    PAYLOAD_DISCARDED = "payload_discarded"
+
+
+class IntegrityStatus(StrEnum):
+    UNVERIFIED = "unverified"
+    VERIFIED = "verified"
+    FAILED = "failed"
+    UNAVAILABLE = "unavailable"
+
+
+class RestorePhase(StrEnum):
+    STAGING_CREATED = "staging_created"
+    CURRENT_TREE_MOVED = "current_tree_moved"
+    REPLACEMENT_INSTALLED = "replacement_installed"
+    REPLACEMENT_VERIFIED = "replacement_verified"
+    ROLLBACK_STARTED = "rollback_started"
+    ROLLBACK_COMPLETED = "rollback_completed"
+    RECOVERY_REQUIRED = "recovery_required"
+
+
+class DiscardPhase(StrEnum):
+    DELETION_STARTED = "deletion_started"
+    PAYLOAD_DELETED = "payload_deleted"
+    CONTROL_CLEANUP_STARTED = "control_cleanup_started"
+
+
+class WorkspaceEventKind(StrEnum):
+    WORKSPACE_CREATED = "workspace_created"
+    CHECKPOINT_CREATED = "checkpoint_created"
+    CHECKPOINT_VERIFIED = "checkpoint_verified"
+    RESTORE_REQUESTED = "restore_requested"
+    RESTORE_COMPLETED = "restore_completed"
+    WORKSPACE_DISCARDED = "workspace_discarded"
+
+
+@dataclass(frozen=True, slots=True)
+class DiscardTransaction:
+    phase: DiscardPhase
+    started_at_utc: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.phase, DiscardPhase):
+            raise WorkspaceValidationError("discard phase must be fixed")
+        validate_timestamp(self.started_at_utc, "discard start timestamp")
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "phase": self.phase.value,
+            "started_at_utc": self.started_at_utc,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectionLimits:
+    max_files: int = MAX_PROJECTED_FILES
+    max_directories: int = MAX_PROJECTED_DIRECTORIES
+    max_file_bytes: int = MAX_FILE_BYTES
+    max_projection_bytes: int = MAX_PROJECTION_BYTES
+    max_manifest_bytes: int = MAX_MANIFEST_BYTES
+
+    def __post_init__(self) -> None:
+        for name, ceiling in (
+            ("max_files", MAX_PROJECTED_FILES),
+            ("max_directories", MAX_PROJECTED_DIRECTORIES),
+            ("max_file_bytes", MAX_FILE_BYTES),
+            ("max_projection_bytes", MAX_PROJECTION_BYTES),
+            ("max_manifest_bytes", MAX_MANIFEST_BYTES),
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= ceiling:
+                raise WorkspaceValidationError(
+                    f"{name} must be between 1 and {ceiling}"
+                )
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "max_file_bytes": self.max_file_bytes,
+            "max_files": self.max_files,
+            "max_directories": self.max_directories,
+            "max_manifest_bytes": self.max_manifest_bytes,
+            "max_projection_bytes": self.max_projection_bytes,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SourceIdentity:
+    identity_sha256: str
+    kind: str
+    root_device: int
+    root_inode: int
+
+    def __post_init__(self) -> None:
+        validate_sha256(self.identity_sha256, "source identity")
+        if self.kind not in {"git", "filesystem"}:
+            raise WorkspaceValidationError("source kind must be git or filesystem")
+        _positive_int(self.root_device, "source device", allow_zero=True)
+        _positive_int(self.root_inode, "source inode")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "identity_sha256": self.identity_sha256,
+            "kind": self.kind,
+            "root_device": self.root_device,
+            "root_inode": self.root_inode,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointDescriptor:
+    checkpoint_id: str
+    kind: CheckpointKind
+    created_at_utc: str
+    expected_tree_fingerprint: str
+    manifest_sha256: str
+    payload_sha256: str
+    file_count: int
+    directory_count: int
+    projected_bytes: int
+    lifecycle: CheckpointLifecycle
+    safe_metadata: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        validate_uuid(self.checkpoint_id, "checkpoint ID")
+        if not isinstance(self.kind, CheckpointKind):
+            raise WorkspaceValidationError("checkpoint kind must be fixed")
+        validate_timestamp(self.created_at_utc, "checkpoint creation timestamp")
+        validate_sha256(self.expected_tree_fingerprint, "checkpoint tree fingerprint")
+        validate_sha256(self.manifest_sha256, "checkpoint manifest digest")
+        validate_sha256(self.payload_sha256, "checkpoint payload digest")
+        _bounded_count(self.file_count, "checkpoint file count", MAX_PROJECTED_FILES)
+        _bounded_count(
+            self.directory_count,
+            "checkpoint directory count",
+            MAX_PROJECTED_DIRECTORIES,
+        )
+        _bounded_count(
+            self.projected_bytes,
+            "checkpoint projected bytes",
+            MAX_PROJECTION_BYTES,
+        )
+        if not isinstance(self.lifecycle, CheckpointLifecycle):
+            raise WorkspaceValidationError("checkpoint lifecycle must be fixed")
+        validate_safe_metadata(self.safe_metadata)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "checkpoint_id": self.checkpoint_id,
+            "created_at_utc": self.created_at_utc,
+            "directory_count": self.directory_count,
+            "expected_tree_fingerprint": self.expected_tree_fingerprint,
+            "file_count": self.file_count,
+            "kind": self.kind.value,
+            "lifecycle": self.lifecycle.value,
+            "manifest_sha256": self.manifest_sha256,
+            "payload_sha256": self.payload_sha256,
+            "projected_bytes": self.projected_bytes,
+            "safe_metadata": [list(item) for item in self.safe_metadata],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointRuntime:
+    checkpoint_id: str
+    integrity_status: IntegrityStatus = IntegrityStatus.UNVERIFIED
+    restore_status: RestoreStatus = RestoreStatus.NOT_REQUESTED
+    last_verified_at_utc: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_uuid(self.checkpoint_id, "checkpoint ID")
+        if not isinstance(self.integrity_status, IntegrityStatus):
+            raise WorkspaceValidationError("checkpoint integrity status must be fixed")
+        if not isinstance(self.restore_status, RestoreStatus):
+            raise WorkspaceValidationError("checkpoint restore status must be fixed")
+        if self.last_verified_at_utc is not None:
+            validate_timestamp(self.last_verified_at_utc, "checkpoint verification timestamp")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "checkpoint_id": self.checkpoint_id,
+            "integrity_status": self.integrity_status.value,
+            "last_verified_at_utc": self.last_verified_at_utc,
+            "restore_status": self.restore_status.value,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceLease:
+    lease_id: str
+    owner_id: str
+    acquired_at_utc: str
+    expires_at_utc: str
+
+    def __post_init__(self) -> None:
+        validate_uuid(self.lease_id, "workspace lease ID")
+        validate_identifier(self.owner_id, "workspace lease owner")
+        validate_timestamp(self.acquired_at_utc, "workspace lease acquisition")
+        validate_timestamp(self.expires_at_utc, "workspace lease expiry")
+        if self.acquired_at_utc >= self.expires_at_utc:
+            raise WorkspaceValidationError("workspace lease expiry must follow acquisition")
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "acquired_at_utc": self.acquired_at_utc,
+            "expires_at_utc": self.expires_at_utc,
+            "lease_id": self.lease_id,
+            "owner_id": self.owner_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreTransaction:
+    transaction_id: str
+    checkpoint_id: str
+    phase: RestorePhase
+    staging_name: str
+    rollback_name: str
+    expected_current_fingerprint: str
+    reserved_bytes: int
+    started_at_utc: str
+
+    def __post_init__(self) -> None:
+        validate_uuid(self.transaction_id, "restore transaction ID")
+        validate_uuid(self.checkpoint_id, "restore checkpoint ID")
+        if not isinstance(self.phase, RestorePhase):
+            raise WorkspaceValidationError("restore phase must be fixed")
+        for value, name in (
+            (self.staging_name, "restore staging name"),
+            (self.rollback_name, "restore rollback name"),
+        ):
+            validate_identifier(value, name)
+        validate_sha256(self.expected_current_fingerprint, "restore expected fingerprint")
+        _bounded_count(
+            self.reserved_bytes,
+            "restore reserved bytes",
+            MAX_AGGREGATE_RESERVED_BYTES,
+        )
+        validate_timestamp(self.started_at_utc, "restore start timestamp")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "checkpoint_id": self.checkpoint_id,
+            "expected_current_fingerprint": self.expected_current_fingerprint,
+            "phase": self.phase.value,
+            "reserved_bytes": self.reserved_bytes,
+            "rollback_name": self.rollback_name,
+            "staging_name": self.staging_name,
+            "started_at_utc": self.started_at_utc,
+            "transaction_id": self.transaction_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceAuditEvent:
+    sequence: int
+    revision: int
+    kind: WorkspaceEventKind
+    timestamp_utc: str
+    operation_fingerprint: str
+
+    def __post_init__(self) -> None:
+        _positive_int(self.sequence, "workspace audit sequence")
+        _positive_int(self.revision, "workspace audit revision")
+        if not isinstance(self.kind, WorkspaceEventKind):
+            raise WorkspaceValidationError("workspace audit kind must be fixed")
+        validate_timestamp(self.timestamp_utc, "workspace audit timestamp")
+        validate_sha256(self.operation_fingerprint, "workspace operation fingerprint")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind.value,
+            "operation_fingerprint": self.operation_fingerprint,
+            "revision": self.revision,
+            "sequence": self.sequence,
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceRecord:
+    workspace_id: str
+    run_id: str
+    source_path: str
+    source_identity: SourceIdentity
+    source_fingerprint: str
+    ownership_nonce: str
+    policy_version: int
+    limits: ProjectionLimits
+    created_at_utc: str
+    revision: int
+    lifecycle: WorkspaceLifecycle
+    reserved_bytes: int
+    current_tree_fingerprint: str | None
+    checkpoints: tuple[CheckpointDescriptor, ...]
+    checkpoint_runtime: tuple[CheckpointRuntime, ...]
+    lease: WorkspaceLease | None
+    restore_transaction: RestoreTransaction | None
+    discard_transaction: DiscardTransaction | None
+    audit: tuple[WorkspaceAuditEvent, ...]
+    next_audit_sequence: int
+
+    def __post_init__(self) -> None:
+        validate_uuid(self.workspace_id, "workspace ID")
+        validate_uuid(self.run_id, "workspace run ID")
+        if not isinstance(self.source_path, str) or not self.source_path.startswith("/"):
+            raise WorkspaceValidationError("workspace source path must be absolute")
+        if len(self.source_path.encode("utf-8")) > MAX_PATH_BYTES:
+            raise WorkspaceValidationError("workspace source path exceeds its byte limit")
+        if any(ord(character) < 32 or ord(character) == 127 for character in self.source_path):
+            raise WorkspaceValidationError("workspace source path contains control characters")
+        if not isinstance(self.source_identity, SourceIdentity):
+            raise WorkspaceValidationError("workspace source identity must be typed")
+        validate_sha256(self.source_fingerprint, "workspace source fingerprint")
+        validate_sha256(self.ownership_nonce, "workspace ownership nonce")
+        if self.policy_version != WORKSPACE_POLICY_VERSION:
+            raise WorkspaceValidationError("unsupported workspace projection policy")
+        if not isinstance(self.limits, ProjectionLimits):
+            raise WorkspaceValidationError("workspace limits must be typed")
+        validate_timestamp(self.created_at_utc, "workspace creation timestamp")
+        _positive_int(self.revision, "workspace revision")
+        if not isinstance(self.lifecycle, WorkspaceLifecycle):
+            raise WorkspaceValidationError("workspace lifecycle must be fixed")
+        _bounded_count(
+            self.reserved_bytes,
+            "workspace reservation",
+            MAX_AGGREGATE_RESERVED_BYTES,
+        )
+        if self.current_tree_fingerprint is not None:
+            validate_sha256(self.current_tree_fingerprint, "workspace tree fingerprint")
+        if (
+            self.lifecycle is WorkspaceLifecycle.DISCARDED
+            and self.reserved_bytes != 0
+        ):
+            raise WorkspaceValidationError(
+                "discarded workspace must not retain a reservation"
+            )
+        if len(self.checkpoints) > MAX_CHECKPOINTS_PER_WORKSPACE:
+            raise WorkspaceValidationError("too many workspace checkpoints")
+        checkpoint_ids = [item.checkpoint_id for item in self.checkpoints]
+        if len(checkpoint_ids) != len(set(checkpoint_ids)):
+            raise WorkspaceValidationError("duplicate checkpoint IDs")
+        runtime_ids = [item.checkpoint_id for item in self.checkpoint_runtime]
+        if runtime_ids != checkpoint_ids:
+            raise WorkspaceValidationError("checkpoint runtime entries are inconsistent")
+        if self.lease is not None and not isinstance(self.lease, WorkspaceLease):
+            raise WorkspaceValidationError("workspace lease must be typed")
+        if self.lifecycle is WorkspaceLifecycle.LEASED and self.lease is None:
+            raise WorkspaceValidationError("leased workspace requires a lease")
+        if self.lifecycle is not WorkspaceLifecycle.LEASED and self.lease is not None:
+            raise WorkspaceValidationError("only leased workspaces may retain a lease")
+        if self.restore_transaction is not None and not isinstance(
+            self.restore_transaction, RestoreTransaction
+        ):
+            raise WorkspaceValidationError("restore transaction must be typed")
+        if self.discard_transaction is not None and not isinstance(
+            self.discard_transaction,
+            DiscardTransaction,
+        ):
+            raise WorkspaceValidationError("discard transaction must be typed")
+        if (
+            self.discard_transaction is not None
+            and self.lifecycle is not WorkspaceLifecycle.DISCARDING
+        ):
+            raise WorkspaceValidationError(
+                "only discarding workspaces may retain a discard transaction"
+            )
+        if (
+            self.lifecycle is WorkspaceLifecycle.DISCARDING
+            and self.discard_transaction is None
+        ):
+            raise WorkspaceValidationError(
+                "discarding workspace requires a discard transaction"
+            )
+        if len(self.audit) > MAX_AUDIT_EVENTS:
+            raise WorkspaceValidationError("too many workspace audit events")
+        if self.next_audit_sequence < len(self.audit) + 1:
+            raise WorkspaceValidationError("workspace audit sequence is inconsistent")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "audit": [item.to_dict() for item in self.audit],
+            "checkpoint_runtime": [item.to_dict() for item in self.checkpoint_runtime],
+            "checkpoints": [item.to_dict() for item in self.checkpoints],
+            "created_at_utc": self.created_at_utc,
+            "current_tree_fingerprint": self.current_tree_fingerprint,
+            "lease": None if self.lease is None else self.lease.to_dict(),
+            "lifecycle": self.lifecycle.value,
+            "limits": self.limits.to_dict(),
+            "next_audit_sequence": self.next_audit_sequence,
+            "ownership_nonce": self.ownership_nonce,
+            "policy_version": self.policy_version,
+            "reserved_bytes": self.reserved_bytes,
+            "restore_transaction": (
+                None if self.restore_transaction is None else self.restore_transaction.to_dict()
+            ),
+            "discard_transaction": (
+                None
+                if self.discard_transaction is None
+                else self.discard_transaction.to_dict()
+            ),
+            "revision": self.revision,
+            "run_id": self.run_id,
+            "source_fingerprint": self.source_fingerprint,
+            "source_identity": self.source_identity.to_dict(),
+            "source_path": self.source_path,
+            "workspace_id": self.workspace_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceReceipt:
+    workspace_id: str
+    checkpoint_id: str | None
+    workspace_revision: int
+    kind: WorkspaceEventKind
+    timestamp_utc: str
+    operation_result_fingerprint: str
+
+    def __post_init__(self) -> None:
+        validate_uuid(self.workspace_id, "receipt workspace ID")
+        if self.checkpoint_id is not None:
+            validate_uuid(self.checkpoint_id, "receipt checkpoint ID")
+        _positive_int(self.workspace_revision, "receipt workspace revision")
+        if not isinstance(self.kind, WorkspaceEventKind):
+            raise WorkspaceValidationError("receipt event kind must be fixed")
+        validate_timestamp(self.timestamp_utc, "receipt timestamp")
+        validate_sha256(
+            self.operation_result_fingerprint,
+            "receipt operation fingerprint",
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceStatus:
+    record: WorkspaceRecord
+    effective_lease_stale: bool
+    source_stale: bool | None
+    source_status: str
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationResult:
+    workspace_id: str
+    checkpoint_id: str | None
+    valid: bool
+    observed_fingerprint: str | None
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceOperationOutcome:
+    record: WorkspaceRecord
+    receipts: tuple[WorkspaceReceipt, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogArchiveStatus:
+    archived_discarded_count: int
+    cumulative_sha256: str
+    compaction_pending: bool
+
+    def __post_init__(self) -> None:
+        _bounded_count(
+            self.archived_discarded_count,
+            "archived discarded workspace count",
+            2**63 - 1,
+        )
+        validate_sha256(self.cumulative_sha256, "workspace catalog archive digest")
+
+
+def operation_fingerprint(value: dict[str, Any]) -> str:
+    from aegis.runs.store import canonical_json_bytes
+
+    return hashlib.sha256(
+        OPERATION_FINGERPRINT_DOMAIN + canonical_json_bytes(value)
+    ).hexdigest()
+
+
+def validate_uuid(value: str, name: str) -> str:
+    try:
+        parsed = UUID(value)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise WorkspaceValidationError(f"{name} must be a canonical UUID") from exc
+    if value != str(parsed):
+        raise WorkspaceValidationError(f"{name} must be a canonical lowercase UUID")
+    return value
+
+
+def validate_sha256(value: str, name: str) -> str:
+    if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
+        raise WorkspaceValidationError(f"{name} must be a lowercase SHA-256")
+    return value
+
+
+def validate_timestamp(value: str, name: str) -> str:
+    if not isinstance(value, str) or _UTC_TIMESTAMP.fullmatch(value) is None:
+        raise WorkspaceValidationError(f"{name} must be canonical UTC milliseconds")
+    return value
+
+
+def validate_identifier(value: str, name: str) -> str:
+    if not isinstance(value, str) or _IDENTIFIER.fullmatch(value) is None:
+        raise WorkspaceValidationError(f"{name} contains unsupported characters")
+    if len(value.encode("utf-8")) > 128:
+        raise WorkspaceValidationError(f"{name} exceeds 128 UTF-8 bytes")
+    return value
+
+
+def validate_safe_metadata(value: tuple[tuple[str, str], ...]) -> None:
+    if type(value) is not tuple or len(value) > MAX_SAFE_METADATA_FIELDS:
+        raise WorkspaceValidationError("checkpoint safe metadata exceeds its field limit")
+    seen: set[str] = set()
+    for item in value:
+        if type(item) is not tuple or len(item) != 2:
+            raise WorkspaceValidationError("checkpoint safe metadata must be key/value pairs")
+        key, field_value = item
+        validate_identifier(key, "checkpoint metadata key")
+        if key in seen:
+            raise WorkspaceValidationError("duplicate checkpoint metadata key")
+        seen.add(key)
+        if len(key.encode("utf-8")) > MAX_SAFE_METADATA_KEY_BYTES:
+            raise WorkspaceValidationError("checkpoint metadata key exceeds its byte limit")
+        if not isinstance(field_value, str) or any(
+            ord(character) < 32 or ord(character) == 127 for character in field_value
+        ):
+            raise WorkspaceValidationError("checkpoint metadata value is unsafe")
+        if len(field_value.encode("utf-8")) > MAX_SAFE_METADATA_VALUE_BYTES:
+            raise WorkspaceValidationError("checkpoint metadata value exceeds its byte limit")
+
+
+def _positive_int(value: int, name: str, *, allow_zero: bool = False) -> None:
+    minimum = 0 if allow_zero else 1
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise WorkspaceValidationError(f"{name} must be a bounded integer")
+
+
+def _bounded_count(value: int, name: str, maximum: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= maximum:
+        raise WorkspaceValidationError(f"{name} exceeds its configured bound")

@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from aegis.project.safety import reject_symlink_components
 from aegis.project.scanner import LANGUAGE_BY_EXTENSION
 
 
@@ -217,23 +218,12 @@ class SourceRetriever:
 
     @staticmethod
     def _reject_root_symlinks(requested_root: Path) -> None:
-        lexical = (
-            requested_root
-            if requested_root.is_absolute()
-            else Path.cwd() / requested_root
+        reject_symlink_components(
+            requested_root,
+            lambda: SourceRetrievalError(
+                f"Project root cannot traverse a symlink: {requested_root}"
+            ),
         )
-        current = Path(lexical.anchor)
-        for part in lexical.parts[1:]:
-            if part in ("", "."):
-                continue
-            if part == "..":
-                current = current.parent
-                continue
-            current = current / part
-            if current.is_symlink():
-                raise SourceRetrievalError(
-                    f"Project root cannot traverse a symlink: {requested_root}"
-                )
 
     def list_candidates(self) -> CandidateListing:
         candidates: list[SourceCandidate] = []

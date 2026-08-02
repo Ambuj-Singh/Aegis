@@ -4,6 +4,7 @@ from aegis.agents.planner import PlannerAgent
 from aegis.cli.code import code
 from aegis.cli.project import project_app
 from aegis.cli.run import run_app
+from aegis.cli.workspace import checkpoint_app, workspace_app
 
 from aegis.config import (
     CODING_MODEL,
@@ -47,6 +48,14 @@ app.add_typer(
 app.add_typer(
     run_app,
     name="run",
+)
+app.add_typer(
+    workspace_app,
+    name="workspace",
+)
+app.add_typer(
+    checkpoint_app,
+    name="checkpoint",
 )
 
 

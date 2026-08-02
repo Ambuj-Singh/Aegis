@@ -203,6 +203,78 @@ class RunService:
         self.store.create(record)
         return record
 
+    def record_workspace_event(
+        self,
+        run_id: str,
+        *,
+        expected_revision: int,
+        receipt: object,
+    ) -> RunRecord:
+        """Record one completed workspace receipt without coupling the stores."""
+
+        from aegis.workspaces.models import WorkspaceEventKind, WorkspaceReceipt
+
+        if type(receipt) is not WorkspaceReceipt:
+            raise RunServiceError("workspace event requires a trusted typed receipt")
+        expected_fingerprint = hashlib.sha256(
+            b"AEGIS-WORKSPACE-OPERATION-V1\x00"
+            + canonical_json_bytes(
+                {
+                    "checkpoint_id": receipt.checkpoint_id,
+                    "kind": receipt.kind.value,
+                    "revision": receipt.workspace_revision,
+                    "workspace_id": receipt.workspace_id,
+                }
+            )
+        ).hexdigest()
+        if receipt.operation_result_fingerprint != expected_fingerprint:
+            raise RunServiceError("workspace receipt fingerprint is inconsistent")
+        mappings = {
+            WorkspaceEventKind.WORKSPACE_CREATED: (
+                AuditEventType.WORKSPACE_CREATED,
+                ReasonCode.WORKSPACE_CREATED,
+            ),
+            WorkspaceEventKind.CHECKPOINT_CREATED: (
+                AuditEventType.WORKSPACE_CHECKPOINT_CREATED,
+                ReasonCode.WORKSPACE_CHECKPOINT_CREATED,
+            ),
+            WorkspaceEventKind.CHECKPOINT_VERIFIED: (
+                AuditEventType.WORKSPACE_CHECKPOINT_VERIFIED,
+                ReasonCode.WORKSPACE_CHECKPOINT_VERIFIED,
+            ),
+            WorkspaceEventKind.RESTORE_REQUESTED: (
+                AuditEventType.WORKSPACE_RESTORE_REQUESTED,
+                ReasonCode.WORKSPACE_RESTORE_REQUESTED,
+            ),
+            WorkspaceEventKind.RESTORE_COMPLETED: (
+                AuditEventType.WORKSPACE_RESTORE_COMPLETED,
+                ReasonCode.WORKSPACE_RESTORE_COMPLETED,
+            ),
+            WorkspaceEventKind.WORKSPACE_DISCARDED: (
+                AuditEventType.WORKSPACE_DISCARDED,
+                ReasonCode.WORKSPACE_DISCARDED,
+            ),
+        }
+        event_type, reason = mappings[receipt.kind]
+
+        def update(record: RunRecord) -> RunRecord:
+            timestamp_dt = self._parse_timestamp(receipt.timestamp_utc)
+            previous_dt = self._parse_timestamp(record.state.last_accepted_clock_utc)
+            if timestamp_dt < previous_dt:
+                raise ClockRegressionError(
+                    "workspace receipt timestamp precedes persisted run time"
+                )
+            return self._replace_with_audit(
+                record,
+                timestamp=receipt.timestamp_utc,
+                actor=ActorCategory.CONTROLLER,
+                event_type=event_type,
+                reason=reason,
+                last_accepted_clock_utc=receipt.timestamp_utc,
+            )
+
+        return self.store.mutate(run_id, expected_revision, update)
+
     def acquire_lease(
         self,
         run_id: str,
