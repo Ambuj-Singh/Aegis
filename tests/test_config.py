@@ -3,6 +3,8 @@ from pathlib import Path
 from subprocess import run
 import sys
 
+import pytest
+
 from aegis import config
 
 
@@ -82,3 +84,30 @@ def test_whitespace_model_overrides_use_documented_defaults() -> None:
     assert read_model_config({name: " \t " for name in OLLAMA_ENVIRONMENT}) == (
         OLLAMA_ENVIRONMENT
     )
+
+
+def test_run_state_root_uses_absolute_xdg_state_home(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("AEGIS_RUN_STATE_ROOT", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    assert config.get_run_state_root() == (tmp_path / "state" / "aegis").resolve()
+
+
+def test_run_state_override_precedes_xdg(monkeypatch, tmp_path: Path) -> None:
+    override = tmp_path / "override"
+    monkeypatch.setenv("AEGIS_RUN_STATE_ROOT", str(override))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    assert config.get_run_state_root() == override.resolve()
+
+
+def test_relative_run_state_override_fails_closed(monkeypatch) -> None:
+    monkeypatch.setenv("AEGIS_RUN_STATE_ROOT", "relative/state")
+    with pytest.raises(ValueError, match="absolute"):
+        config.get_run_state_root()
+
+
+def test_relative_xdg_falls_back_outside_current_directory(monkeypatch) -> None:
+    monkeypatch.delenv("AEGIS_RUN_STATE_ROOT", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", "relative/state")
+    result = config.get_run_state_root()
+    assert result.is_absolute()
+    assert result == (Path.home() / ".local" / "state" / "aegis").resolve()

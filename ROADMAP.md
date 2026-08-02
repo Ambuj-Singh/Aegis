@@ -25,6 +25,7 @@
 - [x] Separately approved allowlisted validation runner
 - [x] Opt-in read-only reviewer for proposed and applied changes
 - [x] Stabilization test baseline
+- [x] Bounded run-control foundation (no worker or execution)
 
 ## Incomplete or disabled
 
@@ -34,6 +35,9 @@
 - [ ] OS-level validation sandbox and network isolation
 
 ## Planned
+
+- [ ] Trusted bounded-run controller and worker lifecycle
+- [ ] Controller integration with separately authorized capabilities
 
 - [ ] Discord interface
 - [ ] Git integration

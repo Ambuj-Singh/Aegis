@@ -32,6 +32,10 @@ aegis code "Add JWT authentication" --project . --apply --validate
 aegis code "Add JWT authentication" --project . --review
 aegis code "Add JWT authentication" --project . --apply --validate --review
 aegis tools list
+aegis run create "Maintain a bounded control record" --domain example
+aegis run list
+aegis run status RUN_ID
+aegis run cancel RUN_ID
 python -m aegis.cli --help
 pytest
 ```
@@ -50,11 +54,19 @@ and the complete first-run walkthrough.
 | `AEGIS_FAST_MODEL` | `gemma3:4b` |
 | `AEGIS_CODING_MODEL` | `qwen3-coder:latest` |
 | `AEGIS_VISION_MODEL` | `qwen3-vl:8b` |
+| `AEGIS_RUN_STATE_ROOT` | `$XDG_STATE_HOME/aegis`, or `~/.local/state/aegis` |
 
 Whitespace-only Ollama/model overrides fall back to their defaults. Database
 locations are derived from `AEGIS_PROJECT_ROOT`: `aegis.db` stores chat history
 and `data/project_index.db` stores the separate project index. Informational
 imports and help/version commands do not create either database.
+
+Bounded run-control records use an independent JSON store outside the project.
+An absolute `AEGIS_RUN_STATE_ROOT` takes precedence. Otherwise an absolute,
+control-character-free `XDG_STATE_HOME` selects `$XDG_STATE_HOME/aegis`;
+invalid or relative XDG values fall back to `~/.local/state/aegis`. A relative
+or malformed explicit override fails closed. Read-only run status/list
+operations never create the state root or lock files.
 
 Project inspection and indexing commands:
 
@@ -137,6 +149,9 @@ reported as a review failure; an already applied patch remains applied.
 - Project scanning, summaries, and CLI management of a separate SQLite project
   index.
 - Project-contained file listing, reading, and text search tools.
+- Bounded persistent run-control records with immutable specifications,
+  revision-CAS updates, leases, budgets, deterministic progress, and an atomic
+  controller safe point.
 
 ## Incomplete or deliberately disabled
 
@@ -147,6 +162,16 @@ reported as a review failure; an already applied patch remains applied.
 - Vision input, Discord, browser/Git integrations, autonomous remediation,
   additional specialist agents, memory agents, and skill execution are not
   implemented.
+- Run records do not start a worker, scheduler, daemon, model, command, network
+  request, or autonomous action. Controller operations are not exposed through
+  the CLI.
+
+Run records are not secret storage. Do not put credentials, tokens, private
+keys, or other secrets in goals, scope locators, criterion descriptions, or
+criterion evidence. Default status output hashes the goal and hides locators,
+evidence, authorization details, lease identities, owners, and diagnostic PIDs;
+`--show-goal` is an explicit disclosure option. List output never includes the
+goal or locators.
 
 Runtime database files are created only when their corresponding persistence
 features are used. See `ARCHITECTURE.md` for boundaries and storage details.
@@ -162,6 +187,12 @@ network sandbox. Application failures attempt rollback; validation or reviewer
 failures occur after successful application and do not roll back automatically.
 Reviewer verdicts are advisory. Browser, Discord, Git integration, autonomous
 remediation, embeddings, and long-term memory are outside this beta.
+
+The bounded run store requires POSIX/WSL `fcntl` locking and no-follow
+filesystem primitives and fails closed when they are unavailable. Its payload
+SHA-256 detects accidental corruption; it is not authentication or tamper
+resistance against another process with state-directory write access. A lease
+coordinates trusted controllers but is not an authentication credential.
 
 Release history is recorded in [CHANGELOG.md](CHANGELOG.md). Run
 `scripts/beta_check.sh` for the temporary-only release verification workflow.
