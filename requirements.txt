@@ -12,3 +12,4 @@ watchdog
 psutil
 discord.py
 playwright
+requests

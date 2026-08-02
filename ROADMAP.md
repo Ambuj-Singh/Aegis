@@ -1,12 +1,44 @@
 # Roadmap
 
-- [ ] Bootstrap
-- [ ] CLI
-- [ ] Ollama
-- [ ] Discord
-- [ ] SQLite Memory
-- [ ] Tools
-- [ ] Git
-- [ ] Browser
-- [ ] Multi-Agent
-- [ ] Skill Distillation
+## Controlled beta status
+
+- [x] Aegis 0.1.0b1 release metadata and documentation
+- [x] End-to-end deterministic acceptance coverage
+- [x] Isolated wheel and source-distribution verification
+- [x] Fresh installed-wheel CLI and import smoke checks
+- [x] Reproducible temporary-only beta check
+
+## Implemented foundations
+
+- [x] Python package and CLI bootstrap
+- [x] Ollama streaming provider and model routing
+- [x] Interactive chat
+- [x] SQLite chat history
+- [x] Structured planner
+- [x] Contained filesystem tools
+- [x] Project scanner and project-index Python API
+- [x] Project scanning and index-management CLI
+- [x] Read-only project context for planner requests
+- [x] Opt-in safe source retrieval for planner requests
+- [x] Read-only coder patch proposals with validated target paths and limits
+- [x] Approval-based patch executor with dry run and rollback
+- [x] Separately approved allowlisted validation runner
+- [x] Opt-in read-only reviewer for proposed and applied changes
+- [x] Stabilization test baseline
+
+## Incomplete or disabled
+
+- [ ] Safe terminal execution model (current tool is not registered)
+- [ ] Vision input path
+- [ ] Explicit chat session selection and lifecycle commands
+- [ ] OS-level validation sandbox and network isolation
+
+## Planned
+
+- [ ] Discord interface
+- [ ] Git integration
+- [ ] Browser integration
+- [ ] Tool-enabled orchestration
+- [ ] Researcher, security, and memory agents
+- [ ] Reviewer-driven remediation and follow-up workflows
+- [ ] Skill execution and distillation

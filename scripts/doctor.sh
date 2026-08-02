@@ -27,5 +27,4 @@ else
 fi
 
 echo
-echo "Doctor complete.”
-
+echo "Doctor complete."

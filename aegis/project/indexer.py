@@ -6,11 +6,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from aegis.config import PROJECT_INDEX_DATABASE_PATH
 from aegis.project.models import ProjectInfo
 from aegis.project.scanner import ProjectScanner
 
-PROJECT_ROOT = Path('/home/stopzodiac/Projects/Aegis')
-DEFAULT_DATABASE_PATH = PROJECT_ROOT / 'data' / 'project_index.db'
+DEFAULT_DATABASE_PATH = PROJECT_INDEX_DATABASE_PATH
 
 
 def utc_now_iso() -> str:
