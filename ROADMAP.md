@@ -34,6 +34,9 @@
 - [x] Persisted phased restore with explicit internal crash recovery
 - [x] Redacted workspace/checkpoint inspection CLI and split run receipts
 - [x] Synchronous persistent-controller state coordination and bounded crash reconciliation
+- [x] One bounded production iteration worker inside disposable workspaces
+- [x] Loopback-only bounded Ollama proposal access with durable pre-action accounting
+- [x] Crash-recoverable application transaction and deterministic evidence review
 
 ## Incomplete or disabled
 
@@ -41,13 +44,15 @@
 - [ ] Vision input path
 - [ ] Explicit chat session selection and lifecycle commands
 - [ ] OS-level validation sandbox and network isolation
+- [ ] Sandboxed project-test execution beyond the trusted Python-syntax recipe
 - [ ] Public workspace creation, checkpoint creation, restore, and recovery
 - [ ] Native Git worktree/checkpoint adapter
 
 ## Planned
 
 - [x] Trusted bounded-run controller foundation with an injected test-only worker
-- [ ] Controller integration with separately authorized capabilities
+- [x] Controller integration with one separately authorized production iteration
+- [ ] Additional production capabilities beyond one coding iteration
 
 - [ ] Discord interface
 - [ ] Git integration

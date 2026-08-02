@@ -133,6 +133,51 @@ class PythonStaticAnalyzer:
             raise RuntimeError("Serialized static diagnostics exceed their limit.")
         return result
 
+    def analyze_contents(
+        self,
+        files: tuple[tuple[str, bytes], ...],
+    ) -> StaticAnalysisResult:
+        """Analyze only supplied complete bytes; never resolve or import anything."""
+
+        if type(files) is not tuple or len(files) > 10:
+            raise RuntimeError("in-memory static analysis input is invalid")
+        diagnostics: list[StaticDiagnostic] = []
+        truncated = False
+        seen: set[str] = set()
+        for item in files:
+            if type(item) is not tuple or len(item) != 2:
+                raise RuntimeError("in-memory static analysis file is malformed")
+            path, output = item
+            if not isinstance(path, str) or not isinstance(output, bytes) or path in seen:
+                raise RuntimeError("in-memory static analysis file is malformed")
+            seen.add(path)
+            if not path.casefold().endswith(".py"):
+                continue
+            file_diagnostics, file_truncated = self._analyze_file(path, output)
+            diagnostics.extend(file_diagnostics)
+            truncated = truncated or file_truncated
+        diagnostics.sort(key=_diagnostic_key)
+        if len(diagnostics) > self.limits.max_total_diagnostics:
+            omitted = diagnostics[self.limits.max_total_diagnostics - 1]
+            diagnostics = diagnostics[: self.limits.max_total_diagnostics - 1]
+            diagnostics.append(
+                self._bounded_diagnostic(
+                    omitted.path,
+                    omitted.line,
+                    omitted.column,
+                    ANALYSIS_TRUNCATED,
+                    "Static diagnostics were truncated at the total count limit.",
+                    False,
+                )
+            )
+            truncated = True
+        diagnostics.sort(key=_diagnostic_key)
+        diagnostics, serialized_truncated = self._bound_serialized(diagnostics)
+        result = StaticAnalysisResult(tuple(diagnostics), truncated or serialized_truncated)
+        if _payload_bytes(result) > self.limits.max_serialized_bytes:
+            raise RuntimeError("Serialized static diagnostics exceed their limit.")
+        return result
+
     def _analyze_file(
         self,
         relative_path: str,

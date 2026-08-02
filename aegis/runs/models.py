@@ -35,6 +35,8 @@ MAX_ACTION_METADATA_FIELDS = 16
 MAX_ACTION_METADATA_KEY_BYTES = 64
 MAX_ACTION_METADATA_VALUE_BYTES = 256
 MAX_ACTION_METADATA_BYTES = 4096
+MAX_WORKER_PHASE_BYTES = 64
+MAX_WORKER_OUTCOME_BYTES = 64
 MAX_APPROVAL_SUMMARY_BYTES = 512
 MIN_APPROVAL_LIFETIME_SECONDS = 60
 MAX_APPROVAL_LIFETIME_SECONDS = 604_800
@@ -695,6 +697,14 @@ class ControllerAttempt:
     checkpoint_intent_fingerprint: str | None = None
     measured_written_bytes: int | None = None
     changed_resource_fingerprints: tuple[str, ...] = ()
+    worker_policy_digest: str | None = None
+    charged_model_calls: int = 0
+    charged_execution_actions: int = 0
+    application_transaction_id: str | None = None
+    proposal_digest: str | None = None
+    worker_phase: str | None = None
+    worker_outcome_code: str | None = None
+    final_evidence_digest: str | None = None
 
     def __post_init__(self) -> None:
         for value, name in (
@@ -733,6 +743,52 @@ class ControllerAttempt:
             raise RunValidationError("duplicate controller changed-resource fingerprint")
         for fingerprint in self.changed_resource_fingerprints:
             validate_sha256(fingerprint, "controller changed-resource fingerprint")
+        if self.worker_policy_digest is not None:
+            validate_sha256(self.worker_policy_digest, "worker policy digest")
+        _bounded_int(self.charged_model_calls, "charged model calls", 0, 1)
+        _bounded_int(
+            self.charged_execution_actions,
+            "charged execution actions",
+            0,
+            3,
+        )
+        if self.application_transaction_id is not None:
+            try:
+                from uuid import UUID
+
+                if str(UUID(self.application_transaction_id)) != self.application_transaction_id:
+                    raise ValueError
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise RunValidationError(
+                    "application transaction ID must be a canonical UUID"
+                ) from exc
+        for value, name, maximum in (
+            (self.worker_phase, "worker phase", MAX_WORKER_PHASE_BYTES),
+            (self.worker_outcome_code, "worker outcome", MAX_WORKER_OUTCOME_BYTES),
+        ):
+            if value is not None:
+                validate_identifier(value, name, maximum)
+        for value, name in (
+            (self.proposal_digest, "proposal digest"),
+            (self.final_evidence_digest, "worker final evidence digest"),
+        ):
+            if value is not None:
+                validate_sha256(value, name)
+        production_fields = (
+            self.charged_model_calls,
+            self.charged_execution_actions,
+            self.application_transaction_id,
+            self.proposal_digest,
+            self.worker_phase,
+            self.worker_outcome_code,
+            self.final_evidence_digest,
+        )
+        if self.worker_policy_digest is None and any(
+            value not in (0, None) for value in production_fields
+        ):
+            raise RunValidationError(
+                "test controller attempt cannot retain production worker evidence"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -749,6 +805,14 @@ class ControllerAttempt:
             "started_at_utc": self.started_at_utc,
             "started_run_revision": self.started_run_revision,
             "workspace_id": self.workspace_id,
+            "worker_policy_digest": self.worker_policy_digest,
+            "charged_model_calls": self.charged_model_calls,
+            "charged_execution_actions": self.charged_execution_actions,
+            "application_transaction_id": self.application_transaction_id,
+            "proposal_digest": self.proposal_digest,
+            "worker_phase": self.worker_phase,
+            "worker_outcome_code": self.worker_outcome_code,
+            "final_evidence_digest": self.final_evidence_digest,
         }
 
 
@@ -1067,17 +1131,22 @@ def _state_from_dict(data: dict[str, Any]) -> RunState:
 
 
 def _controller_attempt_from_dict(data: dict[str, Any]) -> ControllerAttempt:
-    _require_keys(
-        data,
-        {
+    required = {
             "attempt_id", "invocation_id", "sequence", "workspace_id",
             "source_identity_sha256", "baseline_checkpoint_id",
             "baseline_tree_fingerprint", "started_at_utc", "started_run_revision",
             "resulting_tree_fingerprint", "checkpoint_intent_fingerprint",
             "measured_written_bytes", "changed_resource_fingerprints",
-        },
-        "controller attempt",
-    )
+    }
+    production = {
+        "worker_policy_digest", "charged_model_calls",
+        "charged_execution_actions", "application_transaction_id",
+        "proposal_digest", "worker_phase", "worker_outcome_code",
+        "final_evidence_digest",
+    }
+    actual = set(data)
+    if actual != required and actual != required | production:
+        raise RunValidationError("controller attempt fields are invalid")
     return ControllerAttempt(
         attempt_id=data["attempt_id"],
         invocation_id=data["invocation_id"],
@@ -1094,6 +1163,14 @@ def _controller_attempt_from_dict(data: dict[str, Any]) -> ControllerAttempt:
         changed_resource_fingerprints=tuple(
             _list(data["changed_resource_fingerprints"], "controller changed resources")
         ),
+        worker_policy_digest=data.get("worker_policy_digest"),
+        charged_model_calls=data.get("charged_model_calls", 0),
+        charged_execution_actions=data.get("charged_execution_actions", 0),
+        application_transaction_id=data.get("application_transaction_id"),
+        proposal_digest=data.get("proposal_digest"),
+        worker_phase=data.get("worker_phase"),
+        worker_outcome_code=data.get("worker_outcome_code"),
+        final_evidence_digest=data.get("final_evidence_digest"),
     )
 
 

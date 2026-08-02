@@ -8,6 +8,8 @@ from aegis.workspaces.models import (
     CatalogArchiveStatus,
     DiscardPhase,
     DiscardTransaction,
+    ApplicationPhase,
+    ApplicationTransaction,
     IntegrityStatus,
     ProjectionLimits,
     RestorePhase,
@@ -26,6 +28,7 @@ from aegis.workspaces.models import (
 )
 from aegis.workspaces.service import WorkspaceService, WorkspaceServiceError
 from aegis.workspaces.store import WorkspaceStore
+from aegis.workspaces.capability import WorkspaceRootCapability
 
 __all__ = [
     "CheckpointDescriptor",
@@ -35,6 +38,8 @@ __all__ = [
     "CatalogArchiveStatus",
     "DiscardPhase",
     "DiscardTransaction",
+    "ApplicationPhase",
+    "ApplicationTransaction",
     "IntegrityStatus",
     "ProjectionLimits",
     "RestorePhase",
@@ -53,4 +58,5 @@ __all__ = [
     "WorkspaceStatus",
     "WorkspaceTreeCapture",
     "WorkspaceStore",
+    "WorkspaceRootCapability",
 ]

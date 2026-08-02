@@ -47,6 +47,8 @@ MAX_SAFE_METADATA_FIELDS = 16
 MAX_SAFE_METADATA_KEY_BYTES = 64
 MAX_SAFE_METADATA_VALUE_BYTES = 256
 MAX_RECENT_RETIRED_CONTROLLER_CHECKPOINTS = 16
+MAX_APPLICATION_TRANSACTION_METADATA_BYTES = 8 * 1024
+MAX_APPLICATION_ROLLBACK_RESERVED_BYTES = 512 * 1024 * 1024
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -117,6 +119,18 @@ class DiscardPhase(StrEnum):
     DELETION_STARTED = "deletion_started"
     PAYLOAD_DELETED = "payload_deleted"
     CONTROL_CLEANUP_STARTED = "control_cleanup_started"
+
+
+class ApplicationPhase(StrEnum):
+    PREIMAGES_CAPTURED = "preimages_captured"
+    STAGING_COMPLETE = "staging_complete"
+    INSTALL_STARTED = "install_started"
+    WRITES_INSTALLED = "writes_installed"
+    DELETES_APPLIED = "deletes_applied"
+    APPLICATION_VERIFIED = "application_verified"
+    ROLLBACK_STARTED = "rollback_started"
+    ROLLBACK_VERIFIED = "rollback_verified"
+    RECOVERY_REQUIRED = "recovery_required"
 
 
 class WorkspaceEventKind(StrEnum):
@@ -205,6 +219,70 @@ class DiscardTransaction:
         return {
             "phase": self.phase.value,
             "started_at_utc": self.started_at_utc,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationTransaction:
+    transaction_id: str
+    attempt_id: str
+    baseline_checkpoint_id: str
+    baseline_tree_fingerprint: str
+    worker_policy_digest: str
+    proposal_digest: str
+    phase: ApplicationPhase
+    staging_name: str
+    logical_written_bytes: int
+    physical_written_bytes: int
+    rollback_reserved_bytes: int
+    changed_path_digests: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        validate_uuid(self.transaction_id, "application transaction ID")
+        validate_uuid(self.attempt_id, "application attempt ID")
+        validate_uuid(self.baseline_checkpoint_id, "application baseline checkpoint ID")
+        validate_sha256(self.baseline_tree_fingerprint, "application baseline tree")
+        validate_sha256(self.worker_policy_digest, "application worker policy")
+        validate_sha256(self.proposal_digest, "application proposal")
+        if not isinstance(self.phase, ApplicationPhase):
+            raise WorkspaceValidationError("application phase must be fixed")
+        validate_identifier(self.staging_name, "application staging name")
+        _bounded_count(self.logical_written_bytes, "application logical bytes", MAX_PROJECTION_BYTES)
+        _bounded_count(
+            self.physical_written_bytes,
+            "application physical bytes",
+            MAX_APPLICATION_ROLLBACK_RESERVED_BYTES,
+        )
+        _bounded_count(
+            self.rollback_reserved_bytes,
+            "application rollback reservation",
+            MAX_APPLICATION_ROLLBACK_RESERVED_BYTES,
+        )
+        if len(self.changed_path_digests) > 10:
+            raise WorkspaceValidationError("application has too many changed paths")
+        if len(set(self.changed_path_digests)) != len(self.changed_path_digests):
+            raise WorkspaceValidationError("application changed paths are duplicated")
+        for digest in self.changed_path_digests:
+            validate_sha256(digest, "application changed path digest")
+        from aegis.runs.store import canonical_json_bytes
+
+        if len(canonical_json_bytes(self.to_dict())) > MAX_APPLICATION_TRANSACTION_METADATA_BYTES:
+            raise WorkspaceValidationError("application transaction metadata exceeds its limit")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempt_id": self.attempt_id,
+            "baseline_checkpoint_id": self.baseline_checkpoint_id,
+            "baseline_tree_fingerprint": self.baseline_tree_fingerprint,
+            "changed_path_digests": list(self.changed_path_digests),
+            "logical_written_bytes": self.logical_written_bytes,
+            "phase": self.phase.value,
+            "physical_written_bytes": self.physical_written_bytes,
+            "proposal_digest": self.proposal_digest,
+            "rollback_reserved_bytes": self.rollback_reserved_bytes,
+            "staging_name": self.staging_name,
+            "transaction_id": self.transaction_id,
+            "worker_policy_digest": self.worker_policy_digest,
         }
 
 
@@ -453,6 +531,7 @@ class WorkspaceRecord:
     lease: WorkspaceLease | None
     restore_transaction: RestoreTransaction | None
     discard_transaction: DiscardTransaction | None
+    application_transaction: ApplicationTransaction | None
     audit: tuple[WorkspaceAuditEvent, ...]
     next_audit_sequence: int
     retired_controller_checkpoint_archive: RetiredControllerCheckpointArchive
@@ -532,6 +611,20 @@ class WorkspaceRecord:
             raise WorkspaceValidationError(
                 "discarding workspace requires a discard transaction"
             )
+        if self.application_transaction is not None and not isinstance(
+            self.application_transaction,
+            ApplicationTransaction,
+        ):
+            raise WorkspaceValidationError("application transaction must be typed")
+        if self.application_transaction is not None and self.lifecycle not in {
+            WorkspaceLifecycle.READY,
+            WorkspaceLifecycle.LEASED,
+            WorkspaceLifecycle.RESTORING,
+            WorkspaceLifecycle.RECOVERY_REQUIRED,
+        }:
+            raise WorkspaceValidationError(
+                "application transaction requires leased or recovery lifecycle"
+            )
         if len(self.audit) > MAX_AUDIT_EVENTS:
             raise WorkspaceValidationError("too many workspace audit events")
         if self.next_audit_sequence < len(self.audit) + 1:
@@ -571,6 +664,11 @@ class WorkspaceRecord:
                 None
                 if self.discard_transaction is None
                 else self.discard_transaction.to_dict()
+            ),
+            "application_transaction": (
+                None
+                if self.application_transaction is None
+                else self.application_transaction.to_dict()
             ),
             "revision": self.revision,
             "run_id": self.run_id,

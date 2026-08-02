@@ -91,6 +91,18 @@ Internal synchronous controller invocation
   -> separately recorded workspace receipt
   -> one RunService safe point with typed ControllerCommitEvidence
   -> workspace/run lease release and bounded invocation exit
+
+Explicit internal production iteration (no public CLI)
+  -> controller-issued capability bound to run/workspace/lease/revision,
+     baseline, attempt, expiry, and immutable worker-policy digest
+  -> deterministic descriptor-relative context projection
+  -> one durably pre-charged loopback-only Ollama streaming request
+  -> strict versioned complete-content proposal parser
+  -> Aegis-generated diffs + in-memory Python static analysis
+  -> durably pre-charged, phased workspace application transaction
+  -> at most two pre-charged isolated Python-syntax processes
+  -> deterministic evidence reviewer
+  -> reviewer approval: checkpoint/safe point; rejection: verified rollback
 ```
 
 The `project scan` command uses only the scanner and does not construct or write
@@ -199,6 +211,22 @@ The stores intentionally remain separate. Their paths are defined centrally in
 persistence component is instantiated, not during informational imports.
 The project root defaults to the current working directory and can be overridden
 with `AEGIS_PROJECT_ROOT`.
+
+Production application transactions are bounded fields in the existing
+workspace record, not a worker journal. Their phases are `preimages_captured`,
+`staging_complete`, `install_started`, `writes_installed`, `deletes_applied`,
+`application_verified`, `rollback_started`, `rollback_verified`, and
+`recovery_required`. Desired bytes are staged in owned storage outside the
+projected tree. The immutable committed baseline checkpoint is the durable
+rollback material. Interrupted transactions are restored before a pending
+attempt can be resolved or replayed.
+
+Production model, application, and validation-process counters are charged in
+the run record before the corresponding non-replayable action. Written-byte
+budget means logical bytes in the final accepted changed tree. Physical staging
+and rollback bytes are bounded diagnostic evidence and do not double-charge
+logical written-byte usage. Worker results cannot provide fingerprints,
+revisions, timestamps, roots, checkpoint IDs, or lease IDs.
 
 ### Bounded run-control foundation
 

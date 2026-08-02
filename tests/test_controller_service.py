@@ -14,7 +14,7 @@ from aegis.controller import (
     ControllerOutcomeCode,
     ControllerService,
     IterationResult,
-    WorkspaceRootCapability,
+    TestWorkspaceRootCapability,
 )
 from aegis.runs import (
     ApprovalAction,
@@ -93,7 +93,7 @@ def test_controller_commits_checkpoint_before_safe_point_and_never_changes_sourc
     database_before = (source / "aegis.db").read_bytes()
     replacement = b"value = 2\n"
 
-    def worker(capability: WorkspaceRootCapability) -> IterationResult:
+    def worker(capability: TestWorkspaceRootCapability) -> IterationResult:
         capability.write_bytes("app.py", replacement)
         return IterationResult(declared_written_bytes=len(replacement), goal_complete=True)
 
@@ -129,7 +129,7 @@ def test_explicit_workspace_binding_and_source_identity_are_required(tmp_path: P
     controller = ControllerService(runs, workspaces)
     worker_called = False
 
-    def worker(capability: WorkspaceRootCapability) -> IterationResult:
+    def worker(capability: TestWorkspaceRootCapability) -> IterationResult:
         nonlocal worker_called
         worker_called = True
         return IterationResult(goal_complete=True)
@@ -161,7 +161,7 @@ def test_worker_contract_has_no_authoritative_state_fields_and_rejects_bad_byte_
     }
     runs, workspaces, run, workspace, _ = setup_controller(tmp_path)
 
-    def worker(capability: WorkspaceRootCapability) -> IterationResult:
+    def worker(capability: TestWorkspaceRootCapability) -> IterationResult:
         capability.write_text("app.py", "changed\n")
         return IterationResult(declared_written_bytes=1)
 
@@ -203,7 +203,7 @@ def test_approved_but_unconsumed_request_never_starts_worker(tmp_path: Path) -> 
     )
     called = False
 
-    def worker(capability: WorkspaceRootCapability) -> IterationResult:
+    def worker(capability: TestWorkspaceRootCapability) -> IterationResult:
         nonlocal called
         called = True
         return IterationResult()
@@ -305,7 +305,7 @@ def test_crash_after_checkpoint_before_safe_point_restores_durable_baseline_once
 
     monkeypatch.setattr(runs, "record_workspace_event", fail_once)
 
-    def worker(capability: WorkspaceRootCapability) -> IterationResult:
+    def worker(capability: TestWorkspaceRootCapability) -> IterationResult:
         capability.write_text("app.py", "after\n")
         return IterationResult(declared_written_bytes=len(b"after\n"))
 
@@ -345,7 +345,7 @@ def test_budget_exact_limit_commits_once_and_never_starts_one_beyond(tmp_path: P
     runs, workspaces, run, workspace, _ = setup_controller(tmp_path, limits=limits)
     calls = 0
 
-    def worker(capability: WorkspaceRootCapability) -> IterationResult:
+    def worker(capability: TestWorkspaceRootCapability) -> IterationResult:
         nonlocal calls
         calls += 1
         return IterationResult(model_calls=1, execution_actions=1)
@@ -409,7 +409,7 @@ def test_capability_rejects_absolute_escape_and_audit_contains_no_absolute_paths
 ) -> None:
     runs, workspaces, run, workspace, source = setup_controller(tmp_path)
 
-    def worker(capability: WorkspaceRootCapability) -> IterationResult:
+    def worker(capability: TestWorkspaceRootCapability) -> IterationResult:
         capability.write_text(str(tmp_path / "escape.txt"), "forbidden")
         return IterationResult()
 
@@ -877,7 +877,7 @@ def test_sixty_four_crash_reconcile_cycles_do_not_exhaust_checkpoint_capacity(
     for cycle in range(64):
         payload = f"cycle-{cycle:02d}\n"
 
-        def worker(capability: WorkspaceRootCapability, value=payload) -> IterationResult:
+        def worker(capability: TestWorkspaceRootCapability, value=payload) -> IterationResult:
             capability.write_text("app.py", value)
             return IterationResult(declared_written_bytes=len(value.encode()))
 
