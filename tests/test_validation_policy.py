@@ -1,9 +1,11 @@
 import os
+import sys
 from pathlib import Path
 
 import pytest
 
 from aegis.validation import ValidationLimits, ValidationPolicy, ValidationPolicyError
+from aegis.validation import policy as policy_module
 
 
 def executable(path: Path, content: str = "#!/bin/true\n") -> Path:
@@ -167,3 +169,62 @@ def test_sanitized_environment_has_only_policy_values(
         "PYTHONDONTWRITEBYTECODE",
     }
 
+
+@pytest.mark.parametrize("token", ["python", "python3"])
+def test_python_tokens_use_captured_startup_interpreter_and_preserve_arguments(
+    monkeypatch, tmp_path: Path, token: str
+) -> None:
+    venv_bin = tmp_path / "trusted-venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    startup_python = venv_bin / "python"
+    startup_python.symlink_to(Path(sys.executable).resolve())
+    monkeypatch.setattr(
+        policy_module,
+        "TRUSTED_STARTUP_INTERPRETER",
+        startup_python,
+    )
+    policy = policy_with_tools(tmp_path, "python", "python3")
+
+    classification = policy.classify(
+        f"{token} -m pytest -q test_calculator.py"
+    )
+
+    assert classification.allowed, classification.reason
+    assert classification.argv == (
+        token,
+        "-m",
+        "pytest",
+        "-q",
+        "test_calculator.py",
+    )
+    assert classification.executable is not None
+    assert classification.executable.path == startup_python
+    assert policy.revalidate(classification) == startup_python
+
+
+def test_model_cannot_select_or_rewrite_an_arbitrary_python_interpreter(
+    tmp_path: Path,
+) -> None:
+    policy = policy_with_tools(
+        tmp_path,
+        "python",
+        "python3",
+        "python3.12",
+        "pytest",
+    )
+    trusted = policy.classify("python -m pytest -q")
+    unrelated_allowed = policy.classify("pytest -q")
+    explicit = policy.classify("/tmp/model-python -m pytest -q")
+    relative = policy.classify("./model-python -m pytest -q")
+    unrelated = policy.classify("python3.12 -m pytest -q")
+
+    assert trusted.allowed
+    assert trusted.executable is not None
+    assert trusted.executable.path == policy.startup_interpreter
+    assert unrelated_allowed.allowed
+    assert unrelated_allowed.executable is not None
+    assert unrelated_allowed.executable.path.name == "pytest"
+    assert unrelated_allowed.executable.path != policy.startup_interpreter
+    assert not explicit.allowed and explicit.executable is None
+    assert not relative.allowed and relative.executable is None
+    assert not unrelated.allowed and unrelated.executable is None

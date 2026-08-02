@@ -1,3 +1,5 @@
+import json
+
 import typer
 
 from aegis.analysis import PythonStaticAnalyzer, StaticAnalysisResult
@@ -677,6 +679,19 @@ def _render_validation_classifications(classifications) -> None:
     for classification in classifications:
         label = "ALLOWED" if classification.allowed else "REJECTED"
         typer.echo(f"- [{label}] {classification.command}")
+        typer.echo(f"  Suggested command: {classification.command}")
+        typer.echo(
+            "  Classified argv: "
+            + json.dumps(list(classification.argv), ensure_ascii=False)
+        )
+        typer.echo(
+            "  Resolved executable: "
+            + (
+                str(classification.executable.path)
+                if classification.executable is not None
+                else "None"
+            )
+        )
         typer.echo(f"  {classification.reason}")
         for warning in classification.warnings:
             typer.secho(f"  Warning: {warning}", fg=typer.colors.YELLOW)
@@ -688,6 +703,14 @@ def _render_validation_result(result) -> None:
     for command_result in result.results:
         typer.echo()
         typer.echo(f"Command: {command_result.command}")
+        typer.echo(f"Suggested command: {command_result.command}")
+        typer.echo(
+            f"Resolved executable: {command_result.resolved_executable}"
+        )
+        typer.echo(
+            "Actual argv: "
+            + json.dumps(list(command_result.actual_argv), ensure_ascii=False)
+        )
         typer.echo(f"Status: {command_result.status}")
         if command_result.started_at_utc:
             typer.echo(f"Started UTC: {command_result.started_at_utc}")

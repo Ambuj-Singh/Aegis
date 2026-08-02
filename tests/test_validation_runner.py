@@ -1,5 +1,7 @@
 import json
+import io
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -7,6 +9,10 @@ from pathlib import Path
 import pytest
 
 from aegis.validation import ValidationLimits, ValidationPolicy, ValidationRunner
+from aegis.cli.code import (
+    _render_validation_classifications,
+    _render_validation_result,
+)
 
 
 SCRIPT = r'''#!{python}
@@ -169,3 +175,105 @@ def test_runner_does_not_touch_database_or_git_state(tmp_path: Path) -> None:
     assert not (root / "aegis.db").exists()
     assert not (root / "data" / "project_index.db").exists()
 
+
+def test_python_execution_uses_startup_interpreter_shell_false_and_exact_env(
+    capsys, tmp_path: Path
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    policy = ValidationPolicy(root)
+    classification = policy.classify(
+        "python3 -m pytest -q test_calculator.py"
+    )
+    assert classification.allowed, classification.reason
+    captured = {}
+
+    class CompletedProcess:
+        pid = 12345
+
+        def __init__(self):
+            self.stdout = io.BytesIO(b"ok\n")
+            self.stderr = io.BytesIO(b"")
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    def fake_popen(argv, **kwargs):
+        captured["argv"] = argv
+        captured["kwargs"] = kwargs
+        return CompletedProcess()
+
+    result = ValidationRunner(policy, popen_factory=fake_popen).run(
+        (classification,)
+    )
+    expected_argv = [
+        str(policy.startup_interpreter),
+        "-m",
+        "pytest",
+        "-q",
+        "test_calculator.py",
+    ]
+    assert captured["argv"] == expected_argv
+    assert captured["kwargs"]["shell"] is False
+    assert captured["kwargs"]["env"] == policy.environment
+    assert captured["kwargs"]["stdin"] is subprocess.DEVNULL
+    command_result = result.results[0]
+    assert command_result.resolved_executable == str(policy.startup_interpreter)
+    assert command_result.actual_argv == tuple(expected_argv)
+
+    _render_validation_classifications((classification,))
+    _render_validation_result(result)
+    rendered = capsys.readouterr().out
+    assert "Suggested command: python3 -m pytest -q test_calculator.py" in rendered
+    assert f"Resolved executable: {policy.startup_interpreter}" in rendered
+    assert 'Classified argv: ["python3", "-m", "pytest", "-q"' in rendered
+    assert f'Actual argv: ["{policy.startup_interpreter}", "-m", "pytest"' in rendered
+
+
+def test_python_validation_succeeds_with_pytest_from_startup_environment_only(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "pytest.ini").write_text("[pytest]\naddopts = -p no:cacheprovider\n")
+    (root / "test_calculator.py").write_text(
+        "def test_add():\n    assert 2 + 3 == 5\n"
+    )
+    git_marker = root / ".git-state"
+    git_marker.write_text("unchanged\n")
+    policy = ValidationPolicy(root)
+    empty_tools = tmp_path / "empty-tools"
+    empty_tools.mkdir()
+    policy.search_directories = (empty_tools,)
+    policy.environment["PATH"] = str(empty_tools)
+    classification = policy.classify(
+        "python -m pytest -q test_calculator.py"
+    )
+    before = {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+    result = ValidationRunner(policy).run((classification,))
+
+    after = {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+    assert result.status == "passed", result.results[0].stderr
+    assert result.results[0].actual_argv == (
+        str(policy.startup_interpreter),
+        "-m",
+        "pytest",
+        "-q",
+        "test_calculator.py",
+    )
+    assert after == before
+    assert git_marker.read_text() == "unchanged\n"
+    assert not (root / "aegis.db").exists()
+    assert not (root / "data" / "project_index.db").exists()

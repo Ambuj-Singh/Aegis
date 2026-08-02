@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import importlib
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -323,7 +324,7 @@ def test_dry_run_rejects_unable_to_review_for_complete_proposal_evidence(
 def test_apply_and_validation_success(monkeypatch, demo_project: Path) -> None:
     install_transport(
         monkeypatch,
-        proposal_response("pytest -q test_calculator.py"),
+        proposal_response("python -m pytest -q test_calculator.py"),
     )
     result = RUNNER.invoke(
         app,
@@ -339,6 +340,12 @@ def test_apply_and_validation_success(monkeypatch, demo_project: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     assert "Validation passed." in result.output
+    startup_python = Path(sys.executable).absolute()
+    assert f"Resolved executable: {startup_python}" in result.output
+    assert (
+        f'Actual argv: ["{startup_python}", "-m", "pytest", "-q", '
+        '"test_calculator.py"]'
+    ) in result.output
     assert_applied(demo_project)
 
 
