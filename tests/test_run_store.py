@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -8,9 +9,13 @@ from uuid import UUID
 import pytest
 
 from aegis.runs.models import (
+    APPROVAL_ARCHIVE_INITIAL_HEX,
     AUDIT_ARCHIVE_INITIAL_HEX,
     MAX_STATE_BYTES,
     PROGRESS_ARCHIVE_INITIAL_HEX,
+    ApprovalAction,
+    ApprovalRequest,
+    ApprovalRiskLevel,
     AuthorizationGrant,
     BudgetLimits,
     Capability,
@@ -18,6 +23,7 @@ from aegis.runs.models import (
     CriterionStatus,
     ResourceScope,
     RunCreateRequest,
+    RunValidationError,
     SafePointRequest,
     SuccessCriterionDefinition,
 )
@@ -43,6 +49,22 @@ def make_service(root: Path, start: int = 1) -> RunService:
 
 def create(service: RunService, goal: str = "goal"):
     return service.create_run(RunCreateRequest(goal, "test"))
+
+
+class MemoryStore:
+    def __init__(self, record):
+        self.record = record
+
+    def mutate(self, run_id, expected_revision, update):
+        assert run_id == self.record.specification.run_id
+        if self.record.state.revision != expected_revision:
+            raise RunConflictError("revision conflict")
+        self.record = update(self.record)
+        return self.record
+
+    def read(self, run_id):
+        assert run_id == self.record.specification.run_id
+        return self.record
 
 
 def test_missing_reads_are_strictly_read_only(tmp_path: Path) -> None:
@@ -168,6 +190,8 @@ def test_state_size_limit_and_worst_case_legal_shape(tmp_path: Path) -> None:
         budget_limits=BudgetLimits(changed_resources=1024),
     )
     record = service.create_run(request)
+    persistent_store = service.store
+    service.store = MemoryStore(record)  # type: ignore[assignment]
     record = service.acquire_lease(
         record.specification.run_id,
         expected_revision=record.state.revision,
@@ -200,7 +224,48 @@ def test_state_size_limit_and_worst_case_legal_shape(tmp_path: Path) -> None:
     assert len(record.state.changed_resource_fingerprints) == 1024
     assert len(record.state.recent_audit) == 128
     assert len(record.state.recent_progress) == 32
-    assert service.store.serialized_size(record) < MAX_STATE_BYTES
+    for index in range(129):
+        selected_action = ApprovalAction(
+                capability=Capability.RESOURCE_WRITE,
+                scope_id="s31",
+            action_type="replace_resource",
+            metadata=(("resource", f"resource-{index}"),),
+        )
+        approval = service.request_approval(
+            record.specification.run_id,
+            expected_revision=record.state.revision,
+            lease_id=record.state.lease.lease_id,
+            owner_id=record.state.lease.owner_id,
+            action=selected_action,
+            safe_summary="s" * 512,
+            risk_level=ApprovalRiskLevel.HIGH,
+            lifetime_seconds=60,
+        )
+        record = approval.record
+        if index == 128:
+            break
+        record = service.approve_request(
+            record.specification.run_id,
+            approval.request.request_id,
+            expected_revision=record.state.revision,
+        )
+        record = service.consume_approval(
+            record.specification.run_id,
+            approval.request.request_id,
+            expected_revision=record.state.revision,
+            action=selected_action,
+        )
+        record = service.acquire_lease(
+            record.specification.run_id,
+            expected_revision=record.state.revision,
+            owner_id="controller",
+            duration_seconds=300,
+        )
+    assert len(record.state.recent_approvals) == 128
+    assert record.state.approval_archive.archived_count == 1
+    assert record.state.approval_archive.cumulative_sha256 != APPROVAL_ARCHIVE_INITIAL_HEX
+    assert persistent_store.serialized_size(record) == 461_865
+    assert 461_865 < MAX_STATE_BYTES
 
 
 def test_concurrent_reads_observe_complete_old_or_new_records(tmp_path: Path) -> None:
@@ -225,4 +290,54 @@ def test_concurrent_reads_observe_complete_old_or_new_records(tmp_path: Path) ->
 
 
 def test_archive_initial_digests_are_domain_separated() -> None:
-    assert AUDIT_ARCHIVE_INITIAL_HEX != PROGRESS_ARCHIVE_INITIAL_HEX
+    assert len(
+        {
+            AUDIT_ARCHIVE_INITIAL_HEX,
+            PROGRESS_ARCHIVE_INITIAL_HEX,
+            APPROVAL_ARCHIVE_INITIAL_HEX,
+        }
+    ) == 3
+
+
+def test_pending_approval_limit_is_enforced_by_persistence(tmp_path: Path) -> None:
+    service = make_service(tmp_path / "state")
+    scope = ResourceScope("scope", "resource", "opaque")
+    created = service.create_run(RunCreateRequest("goal", "test", scopes=(scope,)))
+    running = service.acquire_lease(
+        created.specification.run_id,
+        expected_revision=1,
+        owner_id="controller",
+    )
+    pending = service.request_approval(
+        running.specification.run_id,
+        expected_revision=2,
+        lease_id=running.state.lease.lease_id,
+        owner_id=running.state.lease.owner_id,
+        action=ApprovalAction(
+            Capability.RESOURCE_WRITE,
+            "scope",
+            "change",
+            (("resource", "one"),),
+        ),
+        safe_summary="One bounded change",
+        risk_level=ApprovalRiskLevel.LOW,
+    ).record
+    base = pending.state.recent_approvals[0]
+    approvals: tuple[ApprovalRequest, ...] = tuple(
+        replace(
+            base,
+            sequence=index,
+            request_id=str(UUID(int=1000 + index)),
+        )
+        for index in range(1, 34)
+    )
+    invalid = replace(
+        pending,
+        state=replace(
+            pending.state,
+            recent_approvals=approvals,
+            next_approval_sequence=34,
+        ),
+    )
+    with pytest.raises(RunValidationError, match="too many pending"):
+        service.store.serialized_size(invalid)

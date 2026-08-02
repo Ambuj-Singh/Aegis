@@ -9,19 +9,31 @@ from typing import Callable
 from uuid import UUID, uuid4
 
 from aegis.runs.models import (
+    APPROVAL_ARCHIVE_DOMAIN,
+    APPROVAL_ARCHIVE_INITIAL_HEX,
     AUDIT_ARCHIVE_DOMAIN,
     AUDIT_ARCHIVE_INITIAL_HEX,
     MAX_ARCHIVED_ENTRIES,
+    MAX_ACTION_METADATA_BYTES,
+    MAX_APPROVAL_LIFETIME_SECONDS,
     MAX_CHANGED_FINGERPRINTS,
     MAX_COUNTERS,
     MAX_CRITERIA,
     MAX_GRANTS,
     MAX_RECENT_AUDIT,
+    MAX_RECENT_APPROVALS,
     MAX_RECENT_PROGRESS,
     MAX_SCOPES,
+    MAX_PENDING_APPROVALS,
+    MIN_APPROVAL_LIFETIME_SECONDS,
     PROGRESS_ARCHIVE_DOMAIN,
     PROGRESS_ARCHIVE_INITIAL_HEX,
     ActorCategory,
+    ApprovalAction,
+    ApprovalRequest,
+    ApprovalResolutionReason,
+    ApprovalRiskLevel,
+    ApprovalStatus,
     ArchiveChain,
     AuditEvent,
     AuditEventType,
@@ -33,6 +45,7 @@ from aegis.runs.models import (
     ControlIntent,
     CriterionEvaluation,
     CriterionStatus,
+    FINAL_APPROVAL_STATUSES,
     FailureCode,
     Lease,
     Lifecycle,
@@ -88,6 +101,23 @@ class RunStatus:
     lease_stale: bool
     goal_sha256: str
     goal_utf8_bytes: int
+    pending_approval_ids: tuple[str, ...]
+    expired_pending_approval_ids: tuple[str, ...]
+    expired_approval_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ApprovalView:
+    request: ApprovalRequest
+    expired_pending: bool
+    expired_unusable: bool
+
+
+@dataclass(frozen=True)
+class ApprovalCreationOutcome:
+    record: RunRecord
+    request: ApprovalRequest | None
+    runtime_expired: bool
 
 
 def _system_clock() -> datetime:
@@ -160,6 +190,9 @@ class RunService:
             progress_archive=ArchiveChain(0, PROGRESS_ARCHIVE_INITIAL_HEX),
             recent_progress=(),
             changed_resource_fingerprints=(),
+            approval_archive=ArchiveChain(0, APPROVAL_ARCHIVE_INITIAL_HEX),
+            recent_approvals=(),
+            next_approval_sequence=1,
             lease=None,
             audit_archive=ArchiveChain(0, AUDIT_ARCHIVE_INITIAL_HEX),
             recent_audit=(audit,),
@@ -192,6 +225,13 @@ class RunService:
                 raise RunServiceError(f"cannot acquire a lease while run is {state.lifecycle.value}")
             if state.lease is not None:
                 raise RunServiceError("run already has a lease")
+            if any(
+                item.status is ApprovalStatus.PENDING
+                for item in state.recent_approvals
+            ):
+                raise RunServiceError(
+                    "run cannot resume while approval requests remain pending"
+                )
             if state.budget_usage.runtime_milliseconds >= record.specification.budget_limits.runtime_milliseconds:
                 raise BudgetExceededError("no active runtime remains for a new action")
             now = self._now(state.last_accepted_clock_utc)
@@ -243,6 +283,366 @@ class RunService:
                 lease_renewal_seconds=duration_seconds,
             ),
         )
+
+    def request_approval(
+        self,
+        run_id: str,
+        *,
+        expected_revision: int,
+        lease_id: str,
+        owner_id: str,
+        action: ApprovalAction,
+        safe_summary: str,
+        risk_level: ApprovalRiskLevel,
+        lifetime_seconds: int = 86_400,
+    ) -> ApprovalCreationOutcome:
+        if type(action) is not ApprovalAction:
+            raise RunServiceError("approval action must be trusted typed controller data")
+        if not isinstance(risk_level, ApprovalRiskLevel):
+            raise RunValidationError("approval risk level must be fixed")
+        validate_text(
+            safe_summary,
+            "approval safe summary",
+            512,
+            forbid_control_characters=True,
+        )
+        if (
+            isinstance(lifetime_seconds, bool)
+            or not isinstance(lifetime_seconds, int)
+            or not MIN_APPROVAL_LIFETIME_SECONDS
+            <= lifetime_seconds
+            <= MAX_APPROVAL_LIFETIME_SECONDS
+        ):
+            raise RunValidationError(
+                "approval lifetime must be between "
+                f"{MIN_APPROVAL_LIFETIME_SECONDS} and "
+                f"{MAX_APPROVAL_LIFETIME_SECONDS} seconds"
+            )
+        created: ApprovalRequest | None = None
+        runtime_expired = False
+
+        def update(record: RunRecord) -> RunRecord:
+            nonlocal created, runtime_expired
+            state = record.state
+            if state.lifecycle in TERMINAL_LIFECYCLES:
+                raise RunServiceError("terminal runs cannot create approval requests")
+            if state.lifecycle is not Lifecycle.RUNNING:
+                raise RunServiceError("approval requests require a running run")
+            now_dt, now = self._now_parts(state.last_accepted_clock_utc)
+            self._validate_lease_identity(state, lease_id, owner_id)
+            deadline = self._runtime_deadline(record)
+            lease_expiry = self._parse_timestamp(state.lease.expires_at_utc)  # type: ignore[union-attr]
+            runtime_already_spent = (
+                state.budget_usage.runtime_milliseconds
+                >= record.specification.budget_limits.runtime_milliseconds
+            )
+            if (
+                (now_dt > deadline or (runtime_already_spent and now_dt >= deadline))
+                and deadline <= lease_expiry
+            ):
+                runtime_expired = True
+                return self._expire_runtime(record, now)
+            if now_dt > lease_expiry:
+                raise LeaseMismatchError("worker lease is stale; explicit recovery is required")
+
+            fingerprint = self._action_fingerprint(record, action)
+            grants = {
+                (item.scope_id, item.capability)
+                for item in record.specification.authorization_manifest
+            }
+            if (action.scope_id, action.capability) in grants:
+                raise RunServiceError(
+                    "action capability is already authorized for the selected scope"
+                )
+            pending_count = sum(
+                item.status is ApprovalStatus.PENDING
+                for item in state.recent_approvals
+            )
+            if pending_count >= MAX_PENDING_APPROVALS:
+                raise RunServiceError(
+                    f"run already has the maximum {MAX_PENDING_APPROVALS} pending approvals"
+                )
+            revision = state.revision + 1
+            created = ApprovalRequest(
+                sequence=state.next_approval_sequence,
+                request_id=str(self._new_uuid("approval request ID")),
+                run_id=record.specification.run_id,
+                created_at_utc=now,
+                capability=action.capability,
+                scope_id=action.scope_id,
+                action_type=action.action_type,
+                action_fingerprint=fingerprint,
+                safe_summary=safe_summary,
+                risk_level=risk_level,
+                expires_at_utc=self._format_timestamp(
+                    now_dt + timedelta(seconds=lifetime_seconds)
+                ),
+                status=ApprovalStatus.PENDING,
+                resolved_at_utc=None,
+                resolution_reason=None,
+                revision_created=revision,
+            )
+            approval_archive, approvals = self._append_approval(
+                state.approval_archive, state.recent_approvals, created
+            )
+            replacement = replace(
+                state,
+                lifecycle=Lifecycle.BLOCKED,
+                block_reason=BlockReason.APPROVAL_PENDING,
+                control_intent=ControlIntent.NONE,
+                budget_usage=self._accrue_runtime(record, now_dt),
+                running_interval_started_at_utc=None,
+                last_accepted_clock_utc=now,
+                approval_archive=approval_archive,
+                recent_approvals=approvals,
+                next_approval_sequence=state.next_approval_sequence + 1,
+                lease=None,
+            )
+            return self._replace_with_audit_state(
+                record,
+                replacement,
+                timestamp=now,
+                actor=ActorCategory.CONTROLLER,
+                event_type=AuditEventType.APPROVAL_REQUESTED,
+                reason=ReasonCode.ACTION_REQUIRES_APPROVAL,
+            )
+
+        result = self.store.mutate(run_id, expected_revision, update)
+        return ApprovalCreationOutcome(result, created, runtime_expired)
+
+    def approve_request(
+        self,
+        run_id: str,
+        request_id: str,
+        *,
+        expected_revision: int,
+    ) -> RunRecord:
+        return self._resolve_approval(
+            run_id,
+            request_id,
+            expected_revision=expected_revision,
+            approved=True,
+        )
+
+    def reject_request(
+        self,
+        run_id: str,
+        request_id: str,
+        *,
+        expected_revision: int,
+    ) -> RunRecord:
+        return self._resolve_approval(
+            run_id,
+            request_id,
+            expected_revision=expected_revision,
+            approved=False,
+        )
+
+    def _resolve_approval(
+        self,
+        run_id: str,
+        request_id: str,
+        *,
+        expected_revision: int,
+        approved: bool,
+    ) -> RunRecord:
+        request_id = self._canonical_request_id(request_id)
+
+        def update(record: RunRecord) -> RunRecord:
+            if record.state.lifecycle in TERMINAL_LIFECYCLES:
+                raise RunServiceError("terminal runs cannot resolve approval requests")
+            now_dt, now = self._now_parts(record.state.last_accepted_clock_utc)
+            target = self._find_approval(record, request_id)
+            if target.status is not ApprovalStatus.PENDING:
+                raise RunServiceError(
+                    f"approval request is not pending: {target.status.value}"
+                )
+            if now_dt >= self._parse_timestamp(target.expires_at_utc):
+                raise RunServiceError(
+                    "approval request has expired; explicit expiry processing is required"
+                )
+            status = ApprovalStatus.APPROVED if approved else ApprovalStatus.REJECTED
+            resolution = (
+                ApprovalResolutionReason.USER_APPROVED
+                if approved
+                else ApprovalResolutionReason.USER_REJECTED
+            )
+            updated = replace(
+                target,
+                status=status,
+                resolved_at_utc=now,
+                resolution_reason=resolution,
+            )
+            approvals = tuple(
+                updated if item.request_id == request_id else item
+                for item in record.state.recent_approvals
+            )
+            still_pending = any(item.status is ApprovalStatus.PENDING for item in approvals)
+            block_reason = (
+                BlockReason.APPROVAL_REJECTED
+                if not approved
+                else (
+                    BlockReason.APPROVAL_PENDING
+                    if still_pending
+                    else BlockReason.APPROVAL_GRANTED
+                )
+            )
+            replacement = replace(
+                record.state,
+                lifecycle=Lifecycle.BLOCKED,
+                block_reason=block_reason,
+                control_intent=ControlIntent.NONE,
+                last_accepted_clock_utc=now,
+                recent_approvals=approvals,
+                lease=None,
+                running_interval_started_at_utc=None,
+            )
+            return self._replace_with_audit_state(
+                record,
+                replacement,
+                timestamp=now,
+                actor=ActorCategory.USER,
+                event_type=(
+                    AuditEventType.APPROVAL_APPROVED
+                    if approved
+                    else AuditEventType.APPROVAL_REJECTED
+                ),
+                reason=(
+                    ReasonCode.USER_APPROVED_ACTION
+                    if approved
+                    else ReasonCode.USER_REJECTED_ACTION
+                ),
+            )
+
+        return self.store.mutate(run_id, expected_revision, update)
+
+    def expire_approvals(self, run_id: str, *, expected_revision: int) -> RunRecord:
+        def update(record: RunRecord) -> RunRecord:
+            if record.state.lifecycle in TERMINAL_LIFECYCLES:
+                raise RunServiceError("terminal runs cannot expire approval requests")
+            now_dt, now = self._now_parts(record.state.last_accepted_clock_utc)
+            expired_ids = {
+                item.request_id
+                for item in record.state.recent_approvals
+                if item.status in {ApprovalStatus.PENDING, ApprovalStatus.APPROVED}
+                and now_dt >= self._parse_timestamp(item.expires_at_utc)
+            }
+            if not expired_ids:
+                return record
+            approvals = tuple(
+                replace(
+                    item,
+                    status=ApprovalStatus.EXPIRED,
+                    resolved_at_utc=now,
+                    resolution_reason=ApprovalResolutionReason.LIFETIME_EXPIRED,
+                )
+                if item.request_id in expired_ids
+                else item
+                for item in record.state.recent_approvals
+            )
+            still_pending = any(item.status is ApprovalStatus.PENDING for item in approvals)
+            usable_approved = any(
+                item.status is ApprovalStatus.APPROVED
+                and now_dt < self._parse_timestamp(item.expires_at_utc)
+                for item in approvals
+            )
+            usage = record.state.budget_usage
+            if record.state.lifecycle is Lifecycle.RUNNING:
+                usage = self._accrue_runtime(record, now_dt)
+            replacement = replace(
+                record.state,
+                lifecycle=Lifecycle.BLOCKED,
+                block_reason=(
+                    BlockReason.APPROVAL_PENDING
+                    if still_pending
+                    else (
+                        BlockReason.APPROVAL_GRANTED
+                        if usable_approved
+                        else BlockReason.APPROVAL_EXPIRED
+                    )
+                ),
+                control_intent=ControlIntent.NONE,
+                budget_usage=usage,
+                last_accepted_clock_utc=now,
+                recent_approvals=approvals,
+                lease=None,
+                running_interval_started_at_utc=None,
+            )
+            return self._replace_with_audit_state(
+                record,
+                replacement,
+                timestamp=now,
+                actor=ActorCategory.SYSTEM,
+                event_type=AuditEventType.APPROVAL_EXPIRED,
+                reason=ReasonCode.APPROVAL_LIFETIME_EXPIRED,
+                additional_audit=tuple(
+                    (
+                        AuditEventType.APPROVAL_EXPIRED,
+                        ActorCategory.SYSTEM,
+                        ReasonCode.APPROVAL_LIFETIME_EXPIRED,
+                    )
+                    for _ in range(len(expired_ids) - 1)
+                ),
+            )
+
+        return self.store.mutate_optional(run_id, expected_revision, update)
+
+    def consume_approval(
+        self,
+        run_id: str,
+        request_id: str,
+        *,
+        expected_revision: int,
+        action: ApprovalAction,
+    ) -> RunRecord:
+        if type(action) is not ApprovalAction:
+            raise RunServiceError("approval action must be trusted typed controller data")
+        request_id = self._canonical_request_id(request_id)
+
+        def update(record: RunRecord) -> RunRecord:
+            if record.state.lifecycle in TERMINAL_LIFECYCLES:
+                raise RunServiceError("terminal runs cannot consume approval requests")
+            now_dt, now = self._now_parts(record.state.last_accepted_clock_utc)
+            target = self._find_approval(record, request_id)
+            if target.status is not ApprovalStatus.APPROVED:
+                raise RunServiceError(
+                    f"approval request is not approved: {target.status.value}"
+                )
+            if now_dt >= self._parse_timestamp(target.expires_at_utc):
+                raise RunServiceError("approved request has expired and cannot be consumed")
+            fingerprint = self._action_fingerprint(record, action)
+            if (
+                target.capability is not action.capability
+                or target.scope_id != action.scope_id
+                or target.action_type != action.action_type
+                or target.action_fingerprint != fingerprint
+            ):
+                raise RunServiceError("approval does not match the exact authorized action")
+            consumed = replace(
+                target,
+                status=ApprovalStatus.CONSUMED,
+                resolved_at_utc=now,
+                resolution_reason=ApprovalResolutionReason.AUTHORIZED_ACTION_CONSUMED,
+            )
+            approvals = tuple(
+                consumed if item.request_id == request_id else item
+                for item in record.state.recent_approvals
+            )
+            replacement = replace(
+                record.state,
+                last_accepted_clock_utc=now,
+                recent_approvals=approvals,
+            )
+            return self._replace_with_audit_state(
+                record,
+                replacement,
+                timestamp=now,
+                actor=ActorCategory.CONTROLLER,
+                event_type=AuditEventType.APPROVAL_CONSUMED,
+                reason=ReasonCode.AUTHORIZED_ACTION_CONSUMED,
+            )
+
+        return self.store.mutate(run_id, expected_revision, update)
 
     def controller_safe_point(
         self,
@@ -376,6 +776,24 @@ class RunService:
             and now_dt > self._parse_timestamp(record.state.lease.expires_at_utc)
         )
         goal_bytes = record.specification.goal.encode("utf-8")
+        pending = tuple(
+            item.request_id
+            for item in record.state.recent_approvals
+            if item.status is ApprovalStatus.PENDING
+            and now_dt < self._parse_timestamp(item.expires_at_utc)
+        )
+        expired_pending = tuple(
+            item.request_id
+            for item in record.state.recent_approvals
+            if item.status is ApprovalStatus.PENDING
+            and now_dt >= self._parse_timestamp(item.expires_at_utc)
+        )
+        expired_approvals = tuple(
+            item.request_id
+            for item in record.state.recent_approvals
+            if item.status in {ApprovalStatus.PENDING, ApprovalStatus.APPROVED}
+            and now_dt >= self._parse_timestamp(item.expires_at_utc)
+        )
         return RunStatus(
             record=record,
             active_runtime_milliseconds=runtime,
@@ -383,10 +801,31 @@ class RunService:
             lease_stale=lease_stale,
             goal_sha256=hashlib.sha256(goal_bytes).hexdigest(),
             goal_utf8_bytes=len(goal_bytes),
+            pending_approval_ids=pending,
+            expired_pending_approval_ids=expired_pending,
+            expired_approval_ids=expired_approvals,
         )
 
     def list_runs(self, *, limit: int = 50, after: str | None = None) -> tuple[list[RunRecord], str | None]:
         return self.store.list(limit=limit, after=after)
+
+    def list_approvals(self, run_id: str) -> tuple[ApprovalView, ...]:
+        record = self.store.read(run_id)
+        now_dt, _ = self._now_parts(record.state.last_accepted_clock_utc)
+        return tuple(
+            ApprovalView(
+                request=item,
+                expired_pending=(
+                    item.status is ApprovalStatus.PENDING
+                    and now_dt >= self._parse_timestamp(item.expires_at_utc)
+                ),
+                expired_unusable=(
+                    item.status in {ApprovalStatus.PENDING, ApprovalStatus.APPROVED}
+                    and now_dt >= self._parse_timestamp(item.expires_at_utc)
+                ),
+            )
+            for item in sorted(record.state.recent_approvals, key=lambda value: value.sequence)
+        )
 
     def _apply_safe_point(
         self,
@@ -637,12 +1076,16 @@ class RunService:
         actor: ActorCategory,
         event_type: AuditEventType,
         reason: ReasonCode,
+        additional_audit: tuple[
+            tuple[AuditEventType, ActorCategory, ReasonCode], ...
+        ] = (),
         **changes: object,
     ) -> RunRecord:
         replacement = replace(record.state, **changes)
         return self._replace_with_audit_state(
             record, replacement, timestamp=timestamp, actor=actor,
             event_type=event_type, reason=reason,
+            additional_audit=additional_audit,
         )
 
     def _replace_with_audit_state(
@@ -654,8 +1097,42 @@ class RunService:
         actor: ActorCategory,
         event_type: AuditEventType,
         reason: ReasonCode,
+        additional_audit: tuple[
+            tuple[AuditEventType, ActorCategory, ReasonCode], ...
+        ] = (),
     ) -> RunRecord:
         old = record.state
+        if replacement.lifecycle in TERMINAL_LIFECYCLES:
+            active_approval_count = sum(
+                item.status in {ApprovalStatus.PENDING, ApprovalStatus.APPROVED}
+                for item in replacement.recent_approvals
+            )
+            if active_approval_count:
+                replacement = replace(
+                    replacement,
+                    recent_approvals=tuple(
+                        replace(
+                            item,
+                            status=ApprovalStatus.CANCELLED,
+                            resolved_at_utc=timestamp,
+                            resolution_reason=ApprovalResolutionReason.RUN_CANCELLED,
+                        )
+                        if item.status in {
+                            ApprovalStatus.PENDING,
+                            ApprovalStatus.APPROVED,
+                        }
+                        else item
+                        for item in replacement.recent_approvals
+                    ),
+                )
+                additional_audit += tuple(
+                    (
+                        AuditEventType.APPROVAL_CANCELLED,
+                        actor,
+                        ReasonCode.RUN_CANCELLED_APPROVAL,
+                    )
+                    for _ in range(active_approval_count)
+                )
         revision = old.revision + 1
         event = AuditEvent(
             sequence=old.next_audit_sequence,
@@ -670,12 +1147,28 @@ class RunService:
             new_control_intent=replacement.control_intent,
         )
         archive, recent = self._append_audit(old.audit_archive, old.recent_audit, event)
+        next_sequence = old.next_audit_sequence + 1
+        for extra_type, extra_actor, extra_reason in additional_audit:
+            extra = AuditEvent(
+                sequence=next_sequence,
+                revision=revision,
+                event_type=extra_type,
+                timestamp_utc=timestamp,
+                actor=extra_actor,
+                reason_code=extra_reason,
+                previous_lifecycle=old.lifecycle,
+                new_lifecycle=replacement.lifecycle,
+                previous_control_intent=old.control_intent,
+                new_control_intent=replacement.control_intent,
+            )
+            archive, recent = self._append_audit(archive, recent, extra)
+            next_sequence += 1
         replacement = replace(
             replacement,
             revision=revision,
             audit_archive=archive,
             recent_audit=recent,
-            next_audit_sequence=old.next_audit_sequence + 1,
+            next_audit_sequence=next_sequence,
         )
         return RunRecord(record.specification, replacement)
 
@@ -704,6 +1197,80 @@ class RunService:
             )
         values.append(observation)
         return archive, tuple(values)
+
+    def _append_approval(
+        self,
+        archive: ArchiveChain,
+        recent: tuple[ApprovalRequest, ...],
+        request: ApprovalRequest,
+    ) -> tuple[ArchiveChain, tuple[ApprovalRequest, ...]]:
+        values = list(recent)
+        if len(values) >= MAX_RECENT_APPROVALS:
+            archive_index = next(
+                (
+                    index
+                    for index, item in enumerate(values)
+                    if item.status in FINAL_APPROVAL_STATUSES
+                ),
+                None,
+            )
+            if archive_index is None:
+                raise RunServiceError(
+                    "approval retention limit reached with no final request available for compaction"
+                )
+            archived = values.pop(archive_index)
+            archive = self._fold_archive(
+                archive,
+                archived.to_dict(),
+                APPROVAL_ARCHIVE_DOMAIN,
+            )
+        values.append(request)
+        return archive, tuple(values)
+
+    def _action_fingerprint(
+        self,
+        record: RunRecord,
+        action: ApprovalAction,
+    ) -> str:
+        scope_ids = {item.scope_id for item in record.specification.scopes}
+        if action.scope_id not in scope_ids:
+            raise RunValidationError(
+                f"approval action references unknown scope ID: {action.scope_id}"
+            )
+        metadata = dict(action.metadata)
+        encoded = canonical_json_bytes(metadata)
+        if len(encoded) > MAX_ACTION_METADATA_BYTES:
+            raise RunValidationError(
+                f"canonical approval metadata exceeds {MAX_ACTION_METADATA_BYTES} UTF-8 bytes"
+            )
+        canonical_action = {
+            "action_type": action.action_type,
+            "capability": action.capability.value,
+            "metadata": metadata,
+            "run_id": record.specification.run_id,
+            "scope_id": action.scope_id,
+        }
+        return hashlib.sha256(canonical_json_bytes(canonical_action)).hexdigest()
+
+    @staticmethod
+    def _find_approval(record: RunRecord, request_id: str) -> ApprovalRequest:
+        for item in record.state.recent_approvals:
+            if item.request_id == request_id:
+                if item.run_id != record.specification.run_id:
+                    break
+                return item
+        raise RunServiceError("approval request not found for this run")
+
+    @staticmethod
+    def _canonical_request_id(value: str) -> str:
+        try:
+            parsed = UUID(value)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise RunServiceError("approval request ID must be a canonical UUID") from exc
+        canonical = str(parsed)
+        if value != canonical:
+            raise RunServiceError("approval request ID must be a canonical lowercase UUID")
+        return canonical
 
     @staticmethod
     def _fold_archive(

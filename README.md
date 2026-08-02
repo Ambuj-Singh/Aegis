@@ -35,6 +35,9 @@ aegis tools list
 aegis run create "Maintain a bounded control record" --domain example
 aegis run list
 aegis run status RUN_ID
+aegis run approvals RUN_ID
+aegis run approve RUN_ID REQUEST_ID --if-revision REVISION
+aegis run reject RUN_ID REQUEST_ID --if-revision REVISION
 aegis run cancel RUN_ID
 python -m aegis.cli --help
 pytest
@@ -67,6 +70,20 @@ control-character-free `XDG_STATE_HOME` selects `$XDG_STATE_HOME/aegis`;
 invalid or relative XDG values fall back to `~/.local/state/aegis`. A relative
 or malformed explicit override fails closed. Read-only run status/list
 operations never create the state root or lock files.
+
+The immutable authorization manifest remains the standing policy for a run.
+Actions already granted for an exact capability and scope continue without a
+new approval record. Trusted future controller code may represent an action
+outside that manifest as one bounded, exact-action approval request. Aegis
+computes its fingerprint from canonical bounded metadata and stores only the
+fingerprint and a safe summary—not the underlying command, content, patch,
+prompt, credential, or payload. Request creation atomically blocks the run and
+releases its lease. Approval is single-use, does not broaden the permanent
+manifest, and never starts or resumes a worker. Rejecting, expiring, or
+cancelling a request cannot authorize it. At its expiry timestamp an approved
+request is unusable; explicit internal expiry processing finalizes eligible
+pending and approved-but-unconsumed requests so bounded retention can compact
+them. Read-only views report effective expiry without changing state.
 
 Project inspection and indexing commands:
 
@@ -152,6 +169,8 @@ reported as a review failure; an already applied patch remains applied.
 - Bounded persistent run-control records with immutable specifications,
   revision-CAS updates, leases, budgets, deterministic progress, and an atomic
   controller safe point.
+- Domain-neutral, expiring, exact-action approval control records with
+  confirmation-gated CLI resolution and single-use typed consumption.
 
 ## Incomplete or deliberately disabled
 
@@ -168,7 +187,7 @@ reported as a review failure; an already applied patch remains applied.
 
 Run records are not secret storage. Do not put credentials, tokens, private
 keys, or other secrets in goals, scope locators, criterion descriptions, or
-criterion evidence. Default status output hashes the goal and hides locators,
+criterion evidence or approval summaries. Default status output hashes the goal and hides locators,
 evidence, authorization details, lease identities, owners, and diagnostic PIDs;
 `--show-goal` is an explicit disclosure option. List output never includes the
 goal or locators.

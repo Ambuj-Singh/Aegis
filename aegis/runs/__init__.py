@@ -6,6 +6,11 @@ capabilities.
 
 from aegis.runs.models import (
     ActorCategory,
+    ApprovalAction,
+    ApprovalRequest,
+    ApprovalResolutionReason,
+    ApprovalRiskLevel,
+    ApprovalStatus,
     AuthorizationGrant,
     BlockReason,
     BudgetCategory,
@@ -27,11 +32,24 @@ from aegis.runs.models import (
     SafePointRequest,
     SuccessCriterionDefinition,
 )
-from aegis.runs.service import RunService, RunStatus, SafePointOutcome
+from aegis.runs.service import (
+    ApprovalCreationOutcome,
+    ApprovalView,
+    RunService,
+    RunStatus,
+    SafePointOutcome,
+)
 from aegis.runs.store import RunStore
 
 __all__ = [
     "ActorCategory",
+    "ApprovalAction",
+    "ApprovalCreationOutcome",
+    "ApprovalRequest",
+    "ApprovalResolutionReason",
+    "ApprovalRiskLevel",
+    "ApprovalStatus",
+    "ApprovalView",
     "AuthorizationGrant",
     "BlockReason",
     "BudgetCategory",

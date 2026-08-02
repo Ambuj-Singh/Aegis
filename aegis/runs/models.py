@@ -23,18 +23,30 @@ MAX_COUNTERS = 64
 MAX_CHANGED_FINGERPRINTS = 1024
 MAX_RECENT_PROGRESS = 32
 MAX_RECENT_AUDIT = 128
+MAX_RECENT_APPROVALS = 128
+MAX_PENDING_APPROVALS = 32
 MAX_RUNTIME_MILLISECONDS = 604_800_000
 MAX_COUNTED_BUDGET = 5000
 MAX_WRITTEN_BYTES = 1_073_741_824
 MAX_ARCHIVED_ENTRIES = 2**63 - 1
+MAX_ACTION_TYPE_BYTES = 64
+MAX_ACTION_METADATA_FIELDS = 16
+MAX_ACTION_METADATA_KEY_BYTES = 64
+MAX_ACTION_METADATA_VALUE_BYTES = 256
+MAX_ACTION_METADATA_BYTES = 4096
+MAX_APPROVAL_SUMMARY_BYTES = 512
+MIN_APPROVAL_LIFETIME_SECONDS = 60
+MAX_APPROVAL_LIFETIME_SECONDS = 604_800
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 AUDIT_ARCHIVE_DOMAIN = b"AEGIS-RUN-AUDIT-ARCHIVE-V1\x00"
 PROGRESS_ARCHIVE_DOMAIN = b"AEGIS-RUN-PROGRESS-ARCHIVE-V1\x00"
+APPROVAL_ARCHIVE_DOMAIN = b"AEGIS-RUN-APPROVAL-ARCHIVE-V1\x00"
 AUDIT_ARCHIVE_INITIAL_HEX = hashlib.sha256(AUDIT_ARCHIVE_DOMAIN).hexdigest()
 PROGRESS_ARCHIVE_INITIAL_HEX = hashlib.sha256(PROGRESS_ARCHIVE_DOMAIN).hexdigest()
+APPROVAL_ARCHIVE_INITIAL_HEX = hashlib.sha256(APPROVAL_ARCHIVE_DOMAIN).hexdigest()
 
 
 class RunValidationError(ValueError):
@@ -111,7 +123,10 @@ class BlockReason(StrEnum):
     MISSING_USER_INFORMATION = "missing_user_information"
     RESOURCE_UNAVAILABLE = "resource_unavailable"
     TEMPORARY_SERVICE_FAILURE = "temporary_service_failure"
-    APPROVAL_REQUIRED = "approval_required"
+    APPROVAL_PENDING = "approval_pending"
+    APPROVAL_GRANTED = "approval_granted"
+    APPROVAL_REJECTED = "approval_rejected"
+    APPROVAL_EXPIRED = "approval_expired"
     LEASE_EXPIRED = "lease_expired"
 
 
@@ -133,6 +148,12 @@ class AuditEventType(StrEnum):
     SAFE_POINT_RECORDED = "safe_point_recorded"
     RUNTIME_EXPIRED = "runtime_expired"
     CANCELLED = "cancelled"
+    APPROVAL_REQUESTED = "approval_requested"
+    APPROVAL_APPROVED = "approval_approved"
+    APPROVAL_REJECTED = "approval_rejected"
+    APPROVAL_EXPIRED = "approval_expired"
+    APPROVAL_CANCELLED = "approval_cancelled"
+    APPROVAL_CONSUMED = "approval_consumed"
 
 
 class ReasonCode(StrEnum):
@@ -156,6 +177,46 @@ class ReasonCode(StrEnum):
     TEMPORARILY_BLOCKED = "temporarily_blocked"
     LEASE_EXPIRED = "lease_expired"
     PAUSE_ACKNOWLEDGED = "pause_acknowledged"
+    ACTION_REQUIRES_APPROVAL = "action_requires_approval"
+    USER_APPROVED_ACTION = "user_approved_action"
+    USER_REJECTED_ACTION = "user_rejected_action"
+    APPROVAL_LIFETIME_EXPIRED = "approval_lifetime_expired"
+    RUN_CANCELLED_APPROVAL = "run_cancelled_approval"
+    AUTHORIZED_ACTION_CONSUMED = "authorized_action_consumed"
+
+
+class ApprovalStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+    CANCELLED = "cancelled"
+    CONSUMED = "consumed"
+
+
+FINAL_APPROVAL_STATUSES = frozenset(
+    {
+        ApprovalStatus.REJECTED,
+        ApprovalStatus.EXPIRED,
+        ApprovalStatus.CANCELLED,
+        ApprovalStatus.CONSUMED,
+    }
+)
+
+
+class ApprovalRiskLevel(StrEnum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+
+class ApprovalResolutionReason(StrEnum):
+    USER_APPROVED = "user_approved"
+    USER_REJECTED = "user_rejected"
+    LIFETIME_EXPIRED = "lifetime_expired"
+    RUN_CANCELLED = "run_cancelled"
+    AUTHORIZED_ACTION_CONSUMED = "authorized_action_consumed"
 
 
 def validate_text(
@@ -238,6 +299,55 @@ class AuthorizationGrant:
 
     def to_dict(self) -> dict[str, Any]:
         return {"scope_id": self.scope_id, "capability": self.capability.value}
+
+
+ApprovalMetadataValue = str | int | bool
+
+
+@dataclass(frozen=True)
+class ApprovalAction:
+    """Trusted, non-persisted canonical metadata for one exact action."""
+
+    capability: Capability
+    scope_id: str
+    action_type: str
+    metadata: tuple[tuple[str, ApprovalMetadataValue], ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.capability, Capability):
+            raise RunValidationError("approval action capability must be fixed")
+        validate_identifier(self.scope_id, "approval action scope ID", MAX_SHORT_IDENTIFIER_BYTES)
+        validate_identifier(self.action_type, "approval action type", MAX_ACTION_TYPE_BYTES)
+        if type(self.metadata) is not tuple:
+            raise RunValidationError("approval action metadata must be an immutable tuple")
+        if not 1 <= len(self.metadata) <= MAX_ACTION_METADATA_FIELDS:
+            raise RunValidationError(
+                f"approval action metadata must contain 1 to {MAX_ACTION_METADATA_FIELDS} fields"
+            )
+        seen: set[str] = set()
+        for item in self.metadata:
+            if type(item) is not tuple or len(item) != 2:
+                raise RunValidationError("approval action metadata entries must be key/value tuples")
+            key, value = item
+            validate_identifier(key, "approval metadata key", MAX_ACTION_METADATA_KEY_BYTES)
+            if key in seen:
+                raise RunValidationError(f"duplicate approval metadata key: {key}")
+            seen.add(key)
+            if isinstance(value, str):
+                validate_text(
+                    value,
+                    "approval metadata value",
+                    MAX_ACTION_METADATA_VALUE_BYTES,
+                    forbid_control_characters=True,
+                )
+            elif isinstance(value, bool):
+                pass
+            elif isinstance(value, int):
+                _bounded_int(value, "approval metadata integer", 0, 2**63 - 1)
+            else:
+                raise RunValidationError(
+                    "approval metadata values must be bounded strings, integers, or booleans"
+                )
 
 
 @dataclass(frozen=True)
@@ -418,6 +528,82 @@ class Lease:
 
 
 @dataclass(frozen=True)
+class ApprovalRequest:
+    sequence: int
+    request_id: str
+    run_id: str
+    created_at_utc: str
+    capability: Capability
+    scope_id: str
+    action_type: str
+    action_fingerprint: str
+    safe_summary: str
+    risk_level: ApprovalRiskLevel
+    expires_at_utc: str
+    status: ApprovalStatus
+    resolved_at_utc: str | None
+    resolution_reason: ApprovalResolutionReason | None
+    revision_created: int
+
+    def __post_init__(self) -> None:
+        _bounded_int(self.sequence, "approval sequence", 1, 2**63 - 1)
+        validate_identifier(self.scope_id, "approval scope ID", MAX_SHORT_IDENTIFIER_BYTES)
+        validate_identifier(self.action_type, "approval action type", MAX_ACTION_TYPE_BYTES)
+        validate_sha256(self.action_fingerprint, "approval action fingerprint")
+        validate_text(
+            self.safe_summary,
+            "approval safe summary",
+            MAX_APPROVAL_SUMMARY_BYTES,
+            forbid_control_characters=True,
+        )
+        if not isinstance(self.capability, Capability):
+            raise RunValidationError("approval capability must be fixed")
+        if not isinstance(self.risk_level, ApprovalRiskLevel):
+            raise RunValidationError("approval risk level must be fixed")
+        if not isinstance(self.status, ApprovalStatus):
+            raise RunValidationError("approval status must be fixed")
+        _bounded_int(self.revision_created, "approval creation revision", 1, 2**63 - 1)
+        if self.status is ApprovalStatus.PENDING:
+            if self.resolved_at_utc is not None or self.resolution_reason is not None:
+                raise RunValidationError("pending approval must not have resolution metadata")
+        elif self.resolved_at_utc is None or self.resolution_reason is None:
+            raise RunValidationError("resolved approval requires fixed resolution metadata")
+        else:
+            expected_reason = {
+                ApprovalStatus.APPROVED: ApprovalResolutionReason.USER_APPROVED,
+                ApprovalStatus.REJECTED: ApprovalResolutionReason.USER_REJECTED,
+                ApprovalStatus.EXPIRED: ApprovalResolutionReason.LIFETIME_EXPIRED,
+                ApprovalStatus.CANCELLED: ApprovalResolutionReason.RUN_CANCELLED,
+                ApprovalStatus.CONSUMED: ApprovalResolutionReason.AUTHORIZED_ACTION_CONSUMED,
+            }[self.status]
+            if self.resolution_reason is not expected_reason:
+                raise RunValidationError(
+                    "approval status and fixed resolution reason are inconsistent"
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sequence": self.sequence,
+            "request_id": self.request_id,
+            "run_id": self.run_id,
+            "created_at_utc": self.created_at_utc,
+            "capability": self.capability.value,
+            "scope_id": self.scope_id,
+            "action_type": self.action_type,
+            "action_fingerprint": self.action_fingerprint,
+            "safe_summary": self.safe_summary,
+            "risk_level": self.risk_level.value,
+            "expires_at_utc": self.expires_at_utc,
+            "status": self.status.value,
+            "resolved_at_utc": self.resolved_at_utc,
+            "resolution_reason": (
+                self.resolution_reason.value if self.resolution_reason else None
+            ),
+            "revision_created": self.revision_created,
+        }
+
+
+@dataclass(frozen=True)
 class AuditEvent:
     sequence: int
     revision: int
@@ -534,6 +720,9 @@ class RunState:
     progress_archive: ArchiveChain
     recent_progress: tuple[ProgressObservation, ...]
     changed_resource_fingerprints: tuple[str, ...]
+    approval_archive: ArchiveChain
+    recent_approvals: tuple[ApprovalRequest, ...]
+    next_approval_sequence: int
     lease: Lease | None
     audit_archive: ArchiveChain
     recent_audit: tuple[AuditEvent, ...]
@@ -556,6 +745,9 @@ class RunState:
             "progress_archive": self.progress_archive.to_dict(),
             "recent_progress": [item.to_dict() for item in self.recent_progress],
             "changed_resource_fingerprints": list(self.changed_resource_fingerprints),
+            "approval_archive": self.approval_archive.to_dict(),
+            "recent_approvals": [item.to_dict() for item in self.recent_approvals],
+            "next_approval_sequence": self.next_approval_sequence,
             "lease": self.lease.to_dict() if self.lease else None,
             "audit_archive": self.audit_archive.to_dict(),
             "recent_audit": [item.to_dict() for item in self.recent_audit],
@@ -670,12 +862,17 @@ def _state_from_dict(data: dict[str, Any]) -> RunState:
         "latest_progress_fingerprint", "consecutive_no_progress", "progress_archive",
         "recent_progress", "changed_resource_fingerprints", "lease", "audit_archive",
         "recent_audit", "next_audit_sequence", "next_progress_iteration",
+        "approval_archive", "recent_approvals", "next_approval_sequence",
     }
     _require_keys(data, expected, "run state")
     evaluations = tuple(_evaluation_from_dict(_mapping(item, "criterion evaluation")) for item in _list(data["criterion_evaluations"], "criterion evaluations"))
     counters = tuple(sorted(_mapping(data["monotonic_progress_counters"], "progress counters").items()))
     recent_progress = tuple(_progress_from_dict(_mapping(item, "progress observation")) for item in _list(data["recent_progress"], "recent progress"))
     recent_audit = tuple(_audit_from_dict(_mapping(item, "audit event")) for item in _list(data["recent_audit"], "recent audit"))
+    recent_approvals = tuple(
+        _approval_from_dict(_mapping(item, "approval request"))
+        for item in _list(data["recent_approvals"], "recent approvals")
+    )
     lease_data = data["lease"]
     return RunState(
         lifecycle=Lifecycle(data["lifecycle"]),
@@ -690,6 +887,11 @@ def _state_from_dict(data: dict[str, Any]) -> RunState:
         progress_archive=_archive_from_dict(_mapping(data["progress_archive"], "progress archive")),
         recent_progress=recent_progress,
         changed_resource_fingerprints=tuple(_list(data["changed_resource_fingerprints"], "changed fingerprints")),
+        approval_archive=_archive_from_dict(
+            _mapping(data["approval_archive"], "approval archive")
+        ),
+        recent_approvals=recent_approvals,
+        next_approval_sequence=data["next_approval_sequence"],
         lease=Lease(**_mapping(lease_data, "lease")) if lease_data is not None else None,
         audit_archive=_archive_from_dict(_mapping(data["audit_archive"], "audit archive")),
         recent_audit=recent_audit, next_audit_sequence=data["next_audit_sequence"],
@@ -727,6 +929,40 @@ def _audit_from_dict(data: dict[str, Any]) -> AuditEvent:
         new_lifecycle=Lifecycle(data["new_lifecycle"]),
         previous_control_intent=ControlIntent(data["previous_control_intent"]) if data["previous_control_intent"] else None,
         new_control_intent=ControlIntent(data["new_control_intent"]),
+    )
+
+
+def _approval_from_dict(data: dict[str, Any]) -> ApprovalRequest:
+    _require_keys(
+        data,
+        {
+            "sequence", "request_id", "run_id", "created_at_utc", "capability",
+            "scope_id", "action_type", "action_fingerprint", "safe_summary",
+            "risk_level", "expires_at_utc", "status", "resolved_at_utc",
+            "resolution_reason", "revision_created",
+        },
+        "approval request",
+    )
+    return ApprovalRequest(
+        sequence=data["sequence"],
+        request_id=data["request_id"],
+        run_id=data["run_id"],
+        created_at_utc=data["created_at_utc"],
+        capability=Capability(data["capability"]),
+        scope_id=data["scope_id"],
+        action_type=data["action_type"],
+        action_fingerprint=data["action_fingerprint"],
+        safe_summary=data["safe_summary"],
+        risk_level=ApprovalRiskLevel(data["risk_level"]),
+        expires_at_utc=data["expires_at_utc"],
+        status=ApprovalStatus(data["status"]),
+        resolved_at_utc=data["resolved_at_utc"],
+        resolution_reason=(
+            ApprovalResolutionReason(data["resolution_reason"])
+            if data["resolution_reason"] is not None
+            else None
+        ),
+        revision_created=data["revision_created"],
     )
 
 

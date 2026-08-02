@@ -6,6 +6,7 @@ from collections.abc import Callable
 import hashlib
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import stat
@@ -15,6 +16,7 @@ from uuid import UUID, uuid4
 from aegis import config
 from aegis.runs.locking import exclusive_lock, require_supported_platform
 from aegis.runs.models import (
+    APPROVAL_ARCHIVE_INITIAL_HEX,
     AUDIT_ARCHIVE_INITIAL_HEX,
     MAX_ARCHIVED_ENTRIES,
     MAX_CHANGED_FINGERPRINTS,
@@ -24,8 +26,14 @@ from aegis.runs.models import (
     MAX_SCOPES,
     PROGRESS_ARCHIVE_INITIAL_HEX,
     MAX_RECENT_AUDIT,
+    MAX_RECENT_APPROVALS,
     MAX_RECENT_PROGRESS,
+    MAX_PENDING_APPROVALS,
+    MAX_APPROVAL_LIFETIME_SECONDS,
+    MIN_APPROVAL_LIFETIME_SECONDS,
     MAX_STATE_BYTES,
+    ApprovalStatus,
+    BlockReason,
     ControlIntent,
     Lifecycle,
     RunRecord,
@@ -121,6 +129,36 @@ class RunStore:
         expected_revision: int,
         update: Callable[[RunRecord], RunRecord],
     ) -> RunRecord:
+        return self._mutate(
+            run_id,
+            expected_revision,
+            update,
+            allow_noop=False,
+        )
+
+    def mutate_optional(
+        self,
+        run_id: str,
+        expected_revision: int,
+        update: Callable[[RunRecord], RunRecord],
+    ) -> RunRecord:
+        """Apply one locked mutation, permitting an exact no-op result."""
+
+        return self._mutate(
+            run_id,
+            expected_revision,
+            update,
+            allow_noop=True,
+        )
+
+    def _mutate(
+        self,
+        run_id: str,
+        expected_revision: int,
+        update: Callable[[RunRecord], RunRecord],
+        *,
+        allow_noop: bool,
+    ) -> RunRecord:
         run_id = canonical_run_id(run_id)
         self._ensure_layout()
         with exclusive_lock(self.locks_directory, f"{run_id}.lock"):
@@ -131,6 +169,8 @@ class RunStore:
                     f"found {current.state.revision}"
                 )
             replacement = update(current)
+            if allow_noop and replacement == current:
+                return current
             if replacement.specification != current.specification:
                 raise RunStoreError("run specification is immutable")
             if replacement.state.revision != current.state.revision + 1:
@@ -451,6 +491,11 @@ class RunStore:
             raise RunValidationError("block reason is valid only in blocked state")
         if state.lifecycle in TERMINAL_LIFECYCLES and state.control_intent is not ControlIntent.NONE:
             raise RunValidationError("terminal state must not retain control intent")
+        if state.lifecycle in TERMINAL_LIFECYCLES and any(
+            item.status in {ApprovalStatus.PENDING, ApprovalStatus.APPROVED}
+            for item in state.recent_approvals
+        ):
+            raise RunValidationError("terminal state must not retain active approvals")
         if state.running_interval_started_at_utc is not None:
             _validate_timestamp(state.running_interval_started_at_utc, "runtime interval start")
             if state.running_interval_started_at_utc > state.last_accepted_clock_utc:
@@ -477,8 +522,15 @@ class RunStore:
             raise RunValidationError("too many recent audit events")
         if len(state.recent_progress) > MAX_RECENT_PROGRESS:
             raise RunValidationError("too many recent progress observations")
+        if len(state.recent_approvals) > MAX_RECENT_APPROVALS:
+            raise RunValidationError("too many retained approval requests")
         _validate_archive(state.audit_archive, AUDIT_ARCHIVE_INITIAL_HEX, "audit")
         _validate_archive(state.progress_archive, PROGRESS_ARCHIVE_INITIAL_HEX, "progress")
+        _validate_archive(
+            state.approval_archive,
+            APPROVAL_ARCHIVE_INITIAL_HEX,
+            "approval",
+        )
         if state.next_audit_sequence != state.audit_archive.archived_count + len(state.recent_audit) + 1:
             raise RunValidationError("audit sequence metadata is inconsistent")
         for offset, event in enumerate(state.recent_audit, state.audit_archive.archived_count + 1):
@@ -498,6 +550,59 @@ class RunStore:
             validate_sha256(observation.fingerprint, "progress fingerprint")
             if len(observation.increased_counters) > MAX_COUNTERS:
                 raise RunValidationError("progress observation has too many counters")
+        if (
+            state.next_approval_sequence
+            != state.approval_archive.archived_count + len(state.recent_approvals) + 1
+        ):
+            raise RunValidationError("approval sequence metadata is inconsistent")
+        pending_count = 0
+        previous_sequence = 0
+        request_ids: set[str] = set()
+        for request in state.recent_approvals:
+            canonical_run_id(request.request_id)
+            canonical_run_id(request.run_id)
+            if request.run_id != specification.run_id:
+                raise RunValidationError("approval belongs to a different run")
+            if request.request_id in request_ids:
+                raise RunValidationError("duplicate approval request ID")
+            request_ids.add(request.request_id)
+            if request.sequence <= previous_sequence or request.sequence >= state.next_approval_sequence:
+                raise RunValidationError("approval sequence ordering is inconsistent")
+            previous_sequence = request.sequence
+            if request.revision_created > state.revision:
+                raise RunValidationError("approval creation revision exceeds run revision")
+            _validate_timestamp(request.created_at_utc, "approval creation timestamp")
+            _validate_timestamp(request.expires_at_utc, "approval expiry timestamp")
+            if request.created_at_utc >= request.expires_at_utc:
+                raise RunValidationError("approval expiry must follow creation")
+            lifetime = int(
+                (
+                    _timestamp_datetime(request.expires_at_utc)
+                    - _timestamp_datetime(request.created_at_utc)
+                ).total_seconds()
+            )
+            if not MIN_APPROVAL_LIFETIME_SECONDS <= lifetime <= MAX_APPROVAL_LIFETIME_SECONDS:
+                raise RunValidationError("approval lifetime is outside configured bounds")
+            if request.created_at_utc > state.last_accepted_clock_utc:
+                raise RunValidationError("approval creation exceeds accepted clock")
+            if request.resolved_at_utc is not None:
+                _validate_timestamp(request.resolved_at_utc, "approval resolution timestamp")
+                if not request.created_at_utc <= request.resolved_at_utc <= state.last_accepted_clock_utc:
+                    raise RunValidationError("approval resolution timestamp is out of order")
+            if request.scope_id not in set(scope_ids):
+                raise RunValidationError("approval references an unknown scope")
+            if (request.scope_id, request.capability.value) in set(grant_keys):
+                raise RunValidationError("approval duplicates permanent authorization")
+            if request.status is ApprovalStatus.PENDING:
+                pending_count += 1
+        if pending_count > MAX_PENDING_APPROVALS:
+            raise RunValidationError("too many pending approval requests")
+        if pending_count and (
+            state.lifecycle is not Lifecycle.BLOCKED
+            or state.block_reason
+            not in {BlockReason.APPROVAL_PENDING, BlockReason.APPROVAL_REJECTED}
+        ):
+            raise RunValidationError("pending approvals require approval-pending blocked state")
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -512,6 +617,12 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _validate_timestamp(value: str, name: str) -> None:
     if not isinstance(value, str) or not _UTC_TIMESTAMP.fullmatch(value):
         raise RunValidationError(f"{name} is not canonical UTC milliseconds")
+
+
+def _timestamp_datetime(value: str) -> datetime:
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+        tzinfo=timezone.utc
+    )
 
 
 def _validate_archive(archive: object, initial: str, name: str) -> None:

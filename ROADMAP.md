@@ -26,6 +26,7 @@
 - [x] Opt-in read-only reviewer for proposed and applied changes
 - [x] Stabilization test baseline
 - [x] Bounded run-control foundation (no worker or execution)
+- [x] Domain-neutral exact-action approval control records
 
 ## Incomplete or disabled
 

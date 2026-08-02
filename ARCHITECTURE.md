@@ -63,6 +63,7 @@ CLI run commands
      -> immutable RunSpecification + mutable RunState
      -> fixed lifecycle, budget, progress, lease, and terminal precedence
      -> one atomic typed controller safe point
+     -> bounded exact-action approval request lifecycle
      -> RunStore
         -> per-run revision CAS under POSIX advisory lock
         -> canonical checksummed JSON and same-directory atomic replacement
@@ -174,7 +175,7 @@ immutable specification contains the goal, domain, opaque resource scopes,
 exact authorization grants, criterion definitions, and budget limits. Mutable
 state contains lifecycle/control state, usage, active-runtime accounting,
 criterion evaluations, monotonic counters, computed progress, lease state, and
-bounded audit/progress evidence.
+bounded audit/progress evidence and one-time approval records.
 
 `blocked` is recoverable and holds no lease. Terminal states are `succeeded`,
 `failed`, `stagnated`, `budget_exhausted`, and `cancelled`. At an atomic
@@ -203,7 +204,8 @@ SHA256(versioned_domain_prefix || previous_32_byte_digest || canonical_entry)
 
 The initial digest is `SHA256(versioned_domain_prefix)`. Audit uses
 `AEGIS-RUN-AUDIT-ARCHIVE-V1\0`; progress uses
-`AEGIS-RUN-PROGRESS-ARCHIVE-V1\0`. Archived counts make compaction explicit,
+`AEGIS-RUN-PROGRESS-ARCHIVE-V1\0`; approvals use
+`AEGIS-RUN-APPROVAL-ARCHIVE-V1\0`. Archived counts make compaction explicit,
 and the chains cannot mix domains. These hashes and the state-envelope checksum
 detect corruption only; they do not authenticate a record against an attacker
 who can rewrite the directory.
@@ -224,6 +226,39 @@ locators, criterion evidence, and authorization internals. Default status shows
 only a goal SHA-256 and byte count; list never displays goal text. Run records
 are not secret storage, and goals, locators, criterion descriptions, and
 evidence must not contain credentials or other secrets.
+
+### Exact-action approvals
+
+The immutable authorization manifest is never changed by an approval. An
+already authorized capability/scope pair needs no approval record. When trusted
+controller code identifies an action outside the manifest, it supplies a typed
+bounded action descriptor containing a capability, existing scope ID, action
+type, and canonical scalar metadata. `RunService` computes a domain-neutral
+SHA-256 fingerprint over the run ID and canonical descriptor. The metadata is
+not persisted; records contain only the fingerprint and a bounded safe summary.
+They must not contain raw commands, source, patches, prompts, credentials,
+messages, file contents, or unrestricted payloads.
+
+Creating a request, changing the run to `blocked/approval_pending`, accruing
+runtime, clearing the lease, appending audit evidence, and assigning the request
+UUID/timestamps occur under one lock and revision write. Public approval and
+rejection require revision CAS and confirmation. Approval leaves the run
+blocked and eligible only for a later explicit internal resume; rejection uses
+`approval_rejected`. Status/list expiry detection is read-only, while explicit
+internal expiry processing atomically finalizes eligible pending and
+approved-but-unconsumed records. The expiry boundary is inclusive: a request is
+unusable when the service clock is equal to or later than `expires_at_utc`.
+Terminal transitions explicitly cancel any remaining pending or
+approved-but-unconsumed request in the same revision.
+
+An approved request is usable once, before expiry, and only when a typed future
+controller call recomputes the same capability, scope, action type, and action
+fingerprint for the same run. A mismatch leaves it approved and unconsumed.
+Consumption records an audit event but executes no action. Retained approvals
+are bounded to 128, pending approvals to 32, and final records compact through
+their own domain-separated archive chain. Pending and unexpired approved
+records are retained; explicitly expired approved records are final and
+compactable.
 
 The Ollama endpoint and configured model names retain local defaults and may be
 overridden with `AEGIS_OLLAMA_URL`, `AEGIS_FAST_MODEL`,

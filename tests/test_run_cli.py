@@ -32,9 +32,11 @@ def cli_service(tmp_path: Path) -> RunService:
 def test_run_command_registration() -> None:
     result = runner.invoke(app, ["run", "--help"])
     assert result.exit_code == 0
-    for command in ("create", "status", "list", "cancel"):
+    for command in (
+        "create", "status", "list", "approvals", "approve", "reject", "cancel"
+    ):
         assert command in result.output
-    for internal in ("pause", "resume", "heartbeat", "progress", "recover"):
+    for internal in ("pause", "resume", "heartbeat", "progress", "recover", "expire"):
         assert runner.invoke(app, ["run", internal, "--help"]).exit_code != 0
 
 

@@ -38,7 +38,7 @@ def _fail(message: str) -> None:
 
 
 def _console() -> Console:
-    return Console(file=sys.stdout, color_system=None, force_terminal=False, width=140)
+    return Console(file=sys.stdout, color_system=None, force_terminal=False, width=220)
 
 
 def _json_object(value: str, name: str) -> dict[str, object]:
@@ -172,6 +172,14 @@ def run_status(
     typer.echo(f"Active runtime (ms)  : {status.active_runtime_milliseconds}")
     typer.echo(f"Runtime limit reached: {'yes' if status.runtime_deadline_reached else 'no'}")
     typer.echo(f"Lease status         : {'stale' if status.lease_stale else ('active' if state.lease else 'none')}")
+    typer.echo(f"Pending approvals    : {len(status.pending_approval_ids)}")
+    if status.pending_approval_ids:
+        typer.echo(f"Pending request IDs  : {', '.join(status.pending_approval_ids)}")
+    if status.expired_approval_ids:
+        typer.echo(
+            "Expired approval IDs : "
+            + ", ".join(status.expired_approval_ids)
+        )
     if state.block_reason is not None:
         typer.echo(f"Block reason         : {state.block_reason.value}")
     if specification.scopes:
@@ -230,6 +238,117 @@ def list_runs(
     _console().print(table)
     if next_cursor:
         typer.echo(f"Next cursor: {next_cursor}")
+
+
+@run_app.command("approvals")
+def list_approvals(
+    run_id: str = typer.Argument(..., help="Canonical run UUID."),
+) -> None:
+    """List bounded approval summaries without changing storage."""
+
+    try:
+        approvals = _service().list_approvals(run_id)
+    except (RunStoreError, RunServiceError, RunValidationError, ValueError, OSError) as exc:
+        _fail(f"Unable to list approvals: {exc}")
+    if not approvals:
+        typer.echo("No retained approval requests.")
+        return
+    table = Table(title="Approval Requests")
+    for heading in (
+        "Request ID", "Capability", "Scope", "Action", "Safe summary", "Risk",
+        "Status", "Created (UTC)", "Expires (UTC)",
+    ):
+        table.add_column(heading)
+    for view in approvals:
+        item = view.request
+        if view.expired_pending:
+            status = "expired (unprocessed)"
+        elif view.expired_unusable:
+            status = f"{item.status.value} (expired/unusable)"
+        else:
+            status = item.status.value
+        table.add_row(
+            item.request_id,
+            item.capability.value,
+            item.scope_id,
+            item.action_type,
+            item.safe_summary,
+            item.risk_level.value,
+            status,
+            item.created_at_utc,
+            item.expires_at_utc,
+        )
+    _console().print(table)
+
+
+def _resolve_approval_cli(
+    *,
+    run_id: str,
+    request_id: str,
+    expected_revision: int,
+    yes: bool,
+    approved: bool,
+) -> None:
+    verb = "approve" if approved else "reject"
+    if not yes and not typer.confirm(
+        f"{verb.capitalize()} request {request_id} for run {run_id}?"
+    ):
+        typer.echo("Cancelled; approval state was not changed.")
+        return
+    try:
+        service = _service()
+        record = (
+            service.approve_request(
+                run_id, request_id, expected_revision=expected_revision
+            )
+            if approved
+            else service.reject_request(
+                run_id, request_id, expected_revision=expected_revision
+            )
+        )
+    except (RunStoreError, RunServiceError, RunValidationError, ValueError, OSError) as exc:
+        _fail(f"Unable to {verb} approval: {exc}")
+    outcome = "approved" if approved else "rejected"
+    typer.echo(
+        f"Approval request {outcome}. Run remains {record.state.lifecycle.value}; "
+        "no worker was started."
+    )
+
+
+@run_app.command("approve")
+def approve_request(
+    run_id: str = typer.Argument(..., help="Canonical run UUID."),
+    request_id: str = typer.Argument(..., help="Canonical approval request UUID."),
+    expected_revision: int = typer.Option(..., "--if-revision", min=1),
+    yes: bool = typer.Option(False, "--yes", "-y"),
+) -> None:
+    """Approve one exact pending action without resuming the run."""
+
+    _resolve_approval_cli(
+        run_id=run_id,
+        request_id=request_id,
+        expected_revision=expected_revision,
+        yes=yes,
+        approved=True,
+    )
+
+
+@run_app.command("reject")
+def reject_request(
+    run_id: str = typer.Argument(..., help="Canonical run UUID."),
+    request_id: str = typer.Argument(..., help="Canonical approval request UUID."),
+    expected_revision: int = typer.Option(..., "--if-revision", min=1),
+    yes: bool = typer.Option(False, "--yes", "-y"),
+) -> None:
+    """Reject one exact pending action without resuming the run."""
+
+    _resolve_approval_cli(
+        run_id=run_id,
+        request_id=request_id,
+        expected_revision=expected_revision,
+        yes=yes,
+        approved=False,
+    )
 
 
 @run_app.command("cancel")
