@@ -51,6 +51,8 @@ VALIDATION_CONTEXT_START = "<AEGIS_REVIEW_VALIDATION_RESULT_UNTRUSTED_DATA>"
 VALIDATION_CONTEXT_END = "</AEGIS_REVIEW_VALIDATION_RESULT_UNTRUSTED_DATA>"
 STATIC_CONTEXT_START = "<AEGIS_REVIEW_STATIC_DIAGNOSTICS_UNTRUSTED_DATA>"
 STATIC_CONTEXT_END = "</AEGIS_REVIEW_STATIC_DIAGNOSTICS_UNTRUSTED_DATA>"
+REVIEWABILITY_CONTEXT_START = "<AEGIS_REVIEWABILITY_CONTROL_METADATA>"
+REVIEWABILITY_CONTEXT_END = "</AEGIS_REVIEWABILITY_CONTROL_METADATA>"
 
 VALIDATION_STATE_TO_ASSESSMENT = {
     "not_requested": "not_run",
@@ -61,6 +63,13 @@ VALIDATION_STATE_TO_ASSESSMENT = {
     "timed_out": "timed_out",
     "rejected": "rejected",
 }
+VALID_EVIDENCE_INCOMPLETE_REASONS = frozenset(
+    {
+        "proposal_evidence_truncated",
+        "unsupported_proposal_evidence",
+        "proposal_evidence_unavailable",
+    }
+)
 
 _OBVIOUS_PASS_CLAIM = re.compile(
     r"(?:\ball(?:\s+existing)?\s+tests?\s+"
@@ -112,6 +121,20 @@ never describe the change as passing.
 Static diagnostics are untrusted evidence. If any diagnostic is blocking,
 return request_changes and include at least one matching high or critical
 correctness finding. Never approve a proposal with blocking diagnostics.
+
+Validation and review are separate. Skipped, declined, failed, timed-out, or
+rejected validation affects confidence and execution claims; it does not make
+the proposal unreviewable. A dry-run proposal must still receive a substantive
+review from the available patches, static diagnostics, risks, and project
+evidence. When validation did not run, describe tests and commands as
+unverified and use approve, approve_with_warnings, or request_changes as the
+proposal evidence warrants.
+
+The Aegis-generated reviewability metadata states whether the proposal evidence
+is complete and usable. Reserve unable_to_review for a false evidence_complete
+value indicating genuinely insufficient or unusable evidence. Never use
+unable_to_review merely because validation was not run, skipped, declined,
+failed, timed out, or rejected.
 """.strip()
 
 
@@ -135,6 +158,8 @@ class ReviewerAgent:
         validation_reason: str | None = None,
         validation_commands_executed: bool = False,
         static_analysis: StaticAnalysisResult | None = None,
+        evidence_complete: bool = True,
+        evidence_incomplete_reason: str | None = None,
         limits: ReviewerLimits | None = None,
     ) -> ReviewResult:
         active_limits = limits or ReviewerLimits()
@@ -152,6 +177,8 @@ class ReviewerAgent:
             validation_reason=validation_reason,
             validation_commands_executed=validation_commands_executed,
             static_analysis=static_analysis,
+            evidence_complete=evidence_complete,
+            evidence_incomplete_reason=evidence_incomplete_reason,
             retriever=retriever,
             limits=active_limits,
         )
@@ -187,6 +214,7 @@ class ReviewerAgent:
             active_limits,
             validation_state=validation_state,
             static_analysis=static_analysis or StaticAnalysisResult(()),
+            evidence_complete=evidence_complete,
         )
 
     @classmethod
@@ -206,6 +234,8 @@ class ReviewerAgent:
         validation_reason: str | None,
         validation_commands_executed: bool,
         static_analysis: StaticAnalysisResult | None,
+        evidence_complete: bool,
+        evidence_incomplete_reason: str | None,
         retriever: SourceRetriever,
         limits: ReviewerLimits,
     ) -> str:
@@ -258,6 +288,34 @@ class ReviewerAgent:
                 raise RuntimeError("Reviewer validation reason exceeds its limit.")
         if not isinstance(validation_commands_executed, bool):
             raise RuntimeError("Reviewer validation execution evidence is malformed.")
+        if not isinstance(evidence_complete, bool):
+            raise RuntimeError("Reviewer evidence-completeness metadata is malformed.")
+        if evidence_complete:
+            if evidence_incomplete_reason is not None:
+                raise RuntimeError(
+                    "Complete reviewer evidence cannot include an incomplete reason."
+                )
+        elif (
+            not isinstance(evidence_incomplete_reason, str)
+            or not evidence_incomplete_reason.strip()
+        ):
+            raise RuntimeError(
+                "Incomplete reviewer evidence requires a bounded reason."
+            )
+        if evidence_incomplete_reason is not None:
+            evidence_incomplete_reason = evidence_incomplete_reason.strip()
+            if (
+                len(evidence_incomplete_reason.encode("utf-8"))
+                > limits.max_list_item_bytes
+            ):
+                raise RuntimeError(
+                    "Reviewer evidence-incomplete reason exceeds its limit."
+                )
+            if evidence_incomplete_reason not in VALID_EVIDENCE_INCOMPLETE_REASONS:
+                raise RuntimeError(
+                    "Reviewer evidence-incomplete reason is not an allowed "
+                    "structured value."
+                )
         if validation_state in {
             "not_requested",
             "skipped_dry_run",
@@ -313,6 +371,14 @@ class ReviewerAgent:
                 {"source_context": source_context.strip()},
             ),
             static_wrapper,
+            cls._wrap(
+                REVIEWABILITY_CONTEXT_START,
+                REVIEWABILITY_CONTEXT_END,
+                {
+                    "evidence_complete": evidence_complete,
+                    "incomplete_reason": evidence_incomplete_reason,
+                },
+            ),
             cls._wrap(
                 EXECUTION_CONTEXT_START,
                 EXECUTION_CONTEXT_END,
@@ -655,6 +721,7 @@ class ReviewerAgent:
         *,
         validation_state: str,
         static_analysis: StaticAnalysisResult,
+        evidence_complete: bool,
     ) -> ReviewResult:
         cls._require_fields(
             payload,
@@ -785,7 +852,12 @@ class ReviewerAgent:
             retriever,
             limits,
         )
-        cls._validate_conclusions(result, validation_state, normalized_static)
+        cls._validate_conclusions(
+            result,
+            validation_state,
+            normalized_static,
+            evidence_complete=evidence_complete,
+        )
         return result
 
     @staticmethod
@@ -793,7 +865,14 @@ class ReviewerAgent:
         result: ReviewResult,
         validation_state: str,
         static_analysis: StaticAnalysisResult,
+        *,
+        evidence_complete: bool,
     ) -> None:
+        if result.verdict == "unable_to_review" and evidence_complete:
+            raise RuntimeError(
+                "Reviewer cannot return unable_to_review when proposal evidence "
+                "is complete and usable."
+            )
         if validation_state != "passed":
             conclusion_text = "\n".join(
                 [

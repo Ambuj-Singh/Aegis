@@ -283,6 +283,43 @@ def test_dry_run_with_validation_and_review_never_writes_or_runs_validation(
     assert_no_runtime_state(demo_project)
 
 
+def test_dry_run_rejects_unable_to_review_for_complete_proposal_evidence(
+    monkeypatch, demo_project: Path
+) -> None:
+    review = review_response("unable_to_review")
+    review["summary"] = (
+        "The validation could not be performed because the patch was not applied "
+        "in dry-run mode."
+    )
+    transport = install_transport(
+        monkeypatch,
+        proposal_response("pytest -q test_calculator.py"),
+        review=review,
+    )
+    before = snapshot(demo_project)
+    result = RUNNER.invoke(
+        app,
+        [
+            "code",
+            GOAL,
+            "--project",
+            str(demo_project),
+            "--apply",
+            "--dry-run",
+            "--validate",
+            "--review",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 1
+    assert transport.calls == ["planner", "coder", "reviewer"]
+    assert snapshot(demo_project) == before
+    assert "Authoritative validation state: skipped_dry_run" in result.output
+    assert "Review unavailable" in result.output
+    assert "evidence is complete and usable" in result.output
+    assert_no_runtime_state(demo_project)
+
+
 def test_apply_and_validation_success(monkeypatch, demo_project: Path) -> None:
     install_transport(
         monkeypatch,

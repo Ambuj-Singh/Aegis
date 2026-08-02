@@ -18,6 +18,8 @@ from aegis.agents.reviewer.agent import (
     PLAN_CONTEXT_START,
     PROPOSAL_CONTEXT_END,
     PROPOSAL_CONTEXT_START,
+    REVIEWABILITY_CONTEXT_END,
+    REVIEWABILITY_CONTEXT_START,
     SOURCE_CONTEXT_END,
     SOURCE_CONTEXT_START,
     STATIC_CONTEXT_END,
@@ -119,7 +121,7 @@ def run_review(
 
 @pytest.mark.parametrize(
     "verdict",
-    ["approve", "approve_with_warnings", "request_changes", "unable_to_review"],
+    ["approve", "approve_with_warnings", "request_changes"],
 )
 def test_valid_verdicts_and_fenced_json(
     monkeypatch, tmp_path: Path, verdict: str
@@ -633,6 +635,118 @@ def test_skipped_dry_run_output_states_validation_is_unverified(
     assert result.summary == payload["summary"]
 
 
+@pytest.mark.parametrize(
+    "state",
+    [
+        "not_requested",
+        "skipped_dry_run",
+        "skipped_by_user",
+        "failed",
+        "timed_out",
+        "rejected",
+    ],
+)
+def test_complete_proposal_cannot_be_dismissed_as_unable_to_review(
+    monkeypatch, tmp_path: Path, state: str
+) -> None:
+    assessment, validation_result, executed = _validation_case(state)
+    payload = valid_review("unable_to_review")
+    payload["validation_assessment"] = assessment
+    payload["summary"] = (
+        "The validation could not be performed, so the proposal cannot be "
+        "reviewed."
+    )
+    with pytest.raises(RuntimeError, match="evidence is complete and usable"):
+        run_review(
+            monkeypatch,
+            tmp_path,
+            payload,
+            validation_requested=state != "not_requested",
+            validation_result=validation_result,
+            validation_state=state,
+            validation_commands_executed=executed,
+        )
+
+
+@pytest.mark.parametrize(
+    "verdict",
+    ["approve", "approve_with_warnings", "request_changes"],
+)
+def test_skipped_validation_accepts_substantive_grounded_verdicts(
+    monkeypatch, tmp_path: Path, verdict: str
+) -> None:
+    payload = valid_review(verdict)
+    payload["summary"] = (
+        "The proposal was reviewed from available evidence; tests and commands "
+        "remain unverified."
+    )
+    if verdict == "request_changes":
+        payload["findings"][0].update(
+            severity="high",
+            category="correctness",
+            title="Correct the proposed branch",
+            details="The proposed condition handles the wrong case.",
+            recommendation="Correct the condition before application.",
+        )
+    result, _ = run_review(
+        monkeypatch,
+        tmp_path,
+        payload,
+        validation_requested=True,
+        validation_state="skipped_dry_run",
+        validation_reason="dry_run_did_not_apply_patch",
+    )
+    assert result.verdict == verdict
+    assert result.validation_assessment == "not_run"
+
+
+def test_genuinely_incomplete_evidence_permits_unable_to_review(
+    monkeypatch, tmp_path: Path
+) -> None:
+    payload = valid_review("unable_to_review")
+    payload["summary"] = (
+        "Proposal evidence was truncated before a substantive review was "
+        "possible."
+    )
+    result, captured = run_review(
+        monkeypatch,
+        tmp_path,
+        payload,
+        evidence_complete=False,
+        evidence_incomplete_reason="proposal_evidence_truncated",
+    )
+    assert result.verdict == "unable_to_review"
+    sent = captured["messages"][1]["content"]
+    reviewability_json = sent.split(
+        REVIEWABILITY_CONTEXT_START + "\n", 1
+    )[1].split("\n" + REVIEWABILITY_CONTEXT_END, 1)[0]
+    assert json.loads(reviewability_json) == {
+        "evidence_complete": False,
+        "incomplete_reason": "proposal_evidence_truncated",
+    }
+
+
+def test_incomplete_evidence_reason_is_required_and_structured(
+    monkeypatch, tmp_path: Path
+) -> None:
+    payload = valid_review("unable_to_review")
+    with pytest.raises(RuntimeError, match="requires a bounded reason"):
+        run_review(
+            monkeypatch,
+            tmp_path,
+            payload,
+            evidence_complete=False,
+        )
+    with pytest.raises(RuntimeError, match="not an allowed structured value"):
+        run_review(
+            monkeypatch,
+            tmp_path,
+            payload,
+            evidence_complete=False,
+            evidence_incomplete_reason="validation_was_skipped",
+        )
+
+
 def _blocking_static(message: str = "subtract is unresolved") -> StaticAnalysisResult:
     return StaticAnalysisResult(
         (
@@ -650,7 +764,7 @@ def _blocking_static(message: str = "subtract is unresolved") -> StaticAnalysisR
 
 @pytest.mark.parametrize(
     "verdict",
-    ["approve", "approve_with_warnings", "unable_to_review"],
+    ["approve", "approve_with_warnings"],
 )
 def test_blocking_diagnostics_require_request_changes_verdict(
     monkeypatch, tmp_path: Path, verdict: str
