@@ -33,6 +33,7 @@
 - [x] Bounded recent discarded history and domain-separated catalog compaction
 - [x] Persisted phased restore with explicit internal crash recovery
 - [x] Redacted workspace/checkpoint inspection CLI and split run receipts
+- [x] Synchronous persistent-controller state coordination and bounded crash reconciliation
 
 ## Incomplete or disabled
 
@@ -45,7 +46,7 @@
 
 ## Planned
 
-- [ ] Trusted bounded-run controller and worker lifecycle
+- [x] Trusted bounded-run controller foundation with an injected test-only worker
 - [ ] Controller integration with separately authorized capabilities
 
 - [ ] Discord interface

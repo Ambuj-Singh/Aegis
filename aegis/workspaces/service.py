@@ -18,7 +18,9 @@ from aegis.workspaces.models import (
     MAX_AGGREGATE_RESERVED_BYTES,
     MAX_AUDIT_EVENTS,
     MAX_CHECKPOINTS_PER_WORKSPACE,
+    MAX_RECENT_RETIRED_CONTROLLER_CHECKPOINTS,
     MAX_METADATA_RECORD_BYTES,
+    CHANGED_RESOURCE_DOMAIN,
     CheckpointDescriptor,
     CheckpointKind,
     CheckpointLifecycle,
@@ -31,6 +33,11 @@ from aegis.workspaces.models import (
     RestorePhase,
     RestoreStatus,
     RestoreTransaction,
+    RetiredControllerCheckpointArchive,
+    RetiredControllerCheckpointSummary,
+    ControllerCheckpointRetirementReason,
+    RETIRED_CONTROLLER_CHECKPOINT_ARCHIVE_DOMAIN,
+    RETIRED_CONTROLLER_CHECKPOINT_ARCHIVE_INITIAL_HEX,
     SourceIdentity,
     VerificationResult,
     WorkspaceAuditEvent,
@@ -42,6 +49,7 @@ from aegis.workspaces.models import (
     WorkspaceReceipt,
     WorkspaceRecord,
     WorkspaceStatus,
+    WorkspaceTreeCapture,
     WorkspaceValidationError,
     operation_fingerprint,
     validate_sha256,
@@ -86,6 +94,7 @@ class WorkspaceService:
         nonce_factory: Callable[[], str] | None = None,
         phase_hook: Callable[[RestorePhase], None] | None = None,
         discard_hook: Callable[[str], None] | None = None,
+        controller_checkpoint_hook: Callable[[str], None] | None = None,
     ) -> None:
         self.store = store or WorkspaceStore()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
@@ -93,6 +102,7 @@ class WorkspaceService:
         self._nonce_factory = nonce_factory or (lambda: secrets.token_hex(32))
         self._phase_hook = phase_hook or (lambda phase: None)
         self._discard_hook = discard_hook or (lambda phase: None)
+        self._controller_checkpoint_hook = controller_checkpoint_hook or (lambda phase: None)
 
     def create_workspace(
         self,
@@ -138,6 +148,10 @@ class WorkspaceService:
             discard_transaction=None,
             audit=(),
             next_audit_sequence=1,
+            retired_controller_checkpoint_archive=RetiredControllerCheckpointArchive(
+                0, RETIRED_CONTROLLER_CHECKPOINT_ARCHIVE_INITIAL_HEX
+            ),
+            recent_retired_controller_checkpoints=(),
         )
         self.store.create(record)
         try:
@@ -507,7 +521,10 @@ class WorkspaceService:
         try:
             with self.store.shared_workspace_lock(workspace_id) as locked:
                 descriptor, _ = self._checkpoint(locked, checkpoint_id)
-                if descriptor.lifecycle is not CheckpointLifecycle.FINALIZED:
+                if descriptor.lifecycle not in {
+                    CheckpointLifecycle.FINALIZED,
+                    CheckpointLifecycle.COMMITTED,
+                }:
                     raise WorkspaceServiceError("checkpoint is not finalized")
                 backend = SnapshotBackend(locked.limits)
                 directory = self.store.checkpoint_directory(workspace_id, checkpoint_id)
@@ -621,6 +638,723 @@ class WorkspaceService:
 
         return self.store.mutate(workspace_id, expected_revision, release)
 
+    def recover_stale_lease(
+        self,
+        workspace_id: str,
+        *,
+        expected_revision: int,
+        expected_lease_id: str | None = None,
+        expected_owner_id: str | None = None,
+    ) -> WorkspaceOperationOutcome:
+        """Explicitly recover one expired workspace lease with a single CAS write."""
+
+        if (expected_lease_id is None) != (expected_owner_id is None):
+            raise WorkspaceValidationError(
+                "workspace recovery lease identity must be complete"
+            )
+
+        def recover(current: WorkspaceRecord) -> WorkspaceRecord:
+            if current.lifecycle is not WorkspaceLifecycle.LEASED or current.lease is None:
+                raise WorkspaceServiceError("workspace has no active lease to recover")
+            if current.restore_transaction is not None or current.discard_transaction is not None:
+                raise WorkspaceServiceError("workspace transaction prevents lease recovery")
+            if expected_lease_id is not None and (
+                current.lease.lease_id != expected_lease_id
+                or current.lease.owner_id != expected_owner_id
+            ):
+                raise WorkspaceServiceError("workspace lease identity mismatch")
+            now_dt = self._now_datetime(current.created_at_utc)
+            if now_dt < self._parse_timestamp(current.lease.expires_at_utc):
+                raise WorkspaceServiceError("workspace lease is not stale")
+            now = self._format_timestamp(now_dt)
+            replacement = replace(
+                current,
+                revision=current.revision + 1,
+                lifecycle=WorkspaceLifecycle.READY,
+                lease=None,
+            )
+            return self._record_event(
+                replacement,
+                WorkspaceEventKind.LEASE_RECOVERED,
+                now,
+                None,
+            )
+
+        record = self.store.mutate(workspace_id, expected_revision, recover)
+        timestamp = record.audit[-1].timestamp_utc
+        return WorkspaceOperationOutcome(
+            record,
+            (
+                self._receipt(
+                    record,
+                    WorkspaceEventKind.LEASE_RECOVERED,
+                    None,
+                    timestamp,
+                ),
+            ),
+        )
+
+    def capture_leased_tree(
+        self,
+        workspace_id: str,
+        *,
+        lease_id: str,
+        owner_id: str,
+        baseline_checkpoint_id: str,
+    ) -> WorkspaceTreeCapture:
+        """Capture verified, path-free change evidence while the mutation lease is held."""
+
+        workspace_id = validate_uuid(workspace_id, "workspace ID")
+        with self.store.shared_workspace_lock(workspace_id) as record:
+            if record.lifecycle is not WorkspaceLifecycle.LEASED or record.lease is None:
+                raise WorkspaceServiceError("workspace capture requires an active lease")
+            if record.lease.lease_id != lease_id or record.lease.owner_id != owner_id:
+                raise WorkspaceServiceError("workspace lease identity mismatch")
+            descriptor, runtime = self._checkpoint(record, baseline_checkpoint_id)
+            if descriptor.lifecycle not in {
+                CheckpointLifecycle.FINALIZED,
+                CheckpointLifecycle.COMMITTED,
+            }:
+                raise WorkspaceServiceError("baseline checkpoint is not finalized")
+            if runtime.integrity_status is not IntegrityStatus.VERIFIED:
+                raise WorkspaceServiceError("baseline checkpoint is not verified")
+            backend = SnapshotBackend(record.limits)
+            baseline = backend.read_manifest(
+                self.store.checkpoint_directory(workspace_id, baseline_checkpoint_id)
+                / "manifest.json"
+            )
+            if baseline.manifest_sha256 != descriptor.manifest_sha256:
+                raise WorkspaceServiceError("baseline checkpoint manifest is inconsistent")
+            current = backend.project(self.store.tree_directory(workspace_id)).manifest
+            before = {item.relative_path: item for item in baseline.entries}
+            after = {item.relative_path: item for item in current.entries}
+            changed: list[str] = []
+            written_bytes = 0
+            for relative_path in sorted(set(before) | set(after)):
+                old = before.get(relative_path)
+                new = after.get(relative_path)
+                if old == new:
+                    continue
+                if new is not None and new.entry_type == "file":
+                    written_bytes += new.size
+                changed.append(
+                    hashlib.sha256(
+                        CHANGED_RESOURCE_DOMAIN
+                        + canonical_json_bytes(
+                            {
+                                "after": None if new is None else new.to_dict(),
+                                "before": None if old is None else old.to_dict(),
+                                "workspace_id": workspace_id,
+                            }
+                        )
+                    ).hexdigest()
+                )
+            return WorkspaceTreeCapture(
+                workspace_id=workspace_id,
+                workspace_revision=record.revision,
+                tree_fingerprint=current.tree_fingerprint,
+                measured_written_bytes=written_bytes,
+                changed_resource_fingerprints=tuple(changed),
+            )
+
+    def create_controller_checkpoint(
+        self,
+        workspace_id: str,
+        *,
+        expected_revision: int,
+        lease_id: str,
+        owner_id: str,
+        expected_current_fingerprint: str,
+        intent_fingerprint: str,
+        attempt_id: str,
+        iteration_sequence: int,
+    ) -> WorkspaceOperationOutcome:
+        """Idempotently checkpoint a leased tree for one exact controller intent."""
+
+        workspace_id = validate_uuid(workspace_id, "workspace ID")
+        validate_sha256(expected_current_fingerprint, "expected workspace fingerprint")
+        validate_sha256(intent_fingerprint, "controller checkpoint intent")
+        validate_uuid(attempt_id, "controller checkpoint attempt ID")
+        if (
+            isinstance(iteration_sequence, bool)
+            or not isinstance(iteration_sequence, int)
+            or not 1 <= iteration_sequence <= 1000
+        ):
+            raise WorkspaceValidationError("controller checkpoint iteration is invalid")
+        checkpoint_id = str(UUID(hex=intent_fingerprint[:32]))
+        observed_record = self.store.read(workspace_id)
+        if (
+            observed_record.revision != expected_revision
+            or observed_record.lifecycle is not WorkspaceLifecycle.LEASED
+            or observed_record.lease is None
+            or observed_record.lease.lease_id != lease_id
+            or observed_record.lease.owner_id != owner_id
+        ):
+            raise WorkspaceConflictError("controller checkpoint lease or revision changed")
+        existing = next(
+            (
+                item
+                for item in observed_record.checkpoints
+                if dict(item.safe_metadata).get("controller_intent_sha256")
+                == intent_fingerprint
+            ),
+            None,
+        )
+        if existing is not None:
+            if existing.lifecycle is CheckpointLifecycle.PREPARING:
+                return self.recover_preparing_controller_checkpoint(
+                    workspace_id,
+                    existing.checkpoint_id,
+                    expected_revision=expected_revision,
+                    intent_fingerprint=intent_fingerprint,
+                    attempt_id=attempt_id,
+                    iteration_sequence=iteration_sequence,
+                )
+            if (
+                existing.checkpoint_id != checkpoint_id
+                or existing.lifecycle
+                not in {
+                    CheckpointLifecycle.FINALIZED_UNCOMMITTED,
+                    CheckpointLifecycle.COMMITTED,
+                }
+                or existing.expected_tree_fingerprint != expected_current_fingerprint
+                or dict(existing.safe_metadata).get("controller_attempt_id") != attempt_id
+                or dict(existing.safe_metadata).get("controller_iteration_sequence")
+                != str(iteration_sequence)
+            ):
+                raise WorkspaceServiceError("controller checkpoint intent is inconsistent")
+            return WorkspaceOperationOutcome(observed_record, ())
+        if any(item.checkpoint_id == checkpoint_id for item in observed_record.checkpoints):
+            raise WorkspaceServiceError("controller checkpoint identity collision")
+        if len(observed_record.checkpoints) >= MAX_CHECKPOINTS_PER_WORKSPACE:
+            raise WorkspaceServiceError("workspace reached its checkpoint limit")
+        if (
+            observed_record.lifecycle is not WorkspaceLifecycle.LEASED
+            or observed_record.lease is None
+            or observed_record.lease.lease_id != lease_id
+            or observed_record.lease.owner_id != owner_id
+        ):
+            raise WorkspaceServiceError("controller checkpoint requires its workspace lease")
+        backend = SnapshotBackend(observed_record.limits)
+        observed = backend.project(self.store.tree_directory(workspace_id))
+        if observed.manifest.tree_fingerprint != expected_current_fingerprint:
+            raise WorkspaceConflictError("workspace fingerprint changed before checkpoint")
+        now = self._now(observed_record.created_at_utc)
+        manifest_bytes = len(observed.manifest.encoded())
+        transient_reservation = self._checked_reservation(
+            2 * (observed.manifest.projected_bytes + manifest_bytes)
+        )
+        persistent_reservation = observed.manifest.projected_bytes + manifest_bytes
+        metadata = (
+            ("controller_attempt_id", attempt_id),
+            ("controller_intent_sha256", intent_fingerprint),
+            ("controller_iteration_sequence", str(iteration_sequence)),
+            ("controller_persistent_reserved_bytes", str(persistent_reservation)),
+            ("controller_transient_reserved_bytes", str(transient_reservation)),
+        )
+        preparing = CheckpointDescriptor(
+            checkpoint_id=checkpoint_id,
+            kind=CheckpointKind.INTERNAL,
+            created_at_utc=now,
+            expected_tree_fingerprint=expected_current_fingerprint,
+            manifest_sha256=observed.manifest.manifest_sha256,
+            payload_sha256=expected_current_fingerprint,
+            file_count=observed.manifest.file_count,
+            directory_count=observed.manifest.directory_count,
+            projected_bytes=observed.manifest.projected_bytes,
+            lifecycle=CheckpointLifecycle.PREPARING,
+            safe_metadata=metadata,
+        )
+
+        def reserve(current: WorkspaceRecord) -> WorkspaceRecord:
+            if (
+                current.lifecycle is not WorkspaceLifecycle.LEASED
+                or current.lease is None
+                or current.lease.lease_id != lease_id
+                or current.lease.owner_id != owner_id
+            ):
+                raise WorkspaceServiceError("controller workspace lease changed")
+            return replace(
+                current,
+                revision=current.revision + 1,
+                reserved_bytes=self._checked_reservation(
+                    current.reserved_bytes + transient_reservation
+                ),
+                checkpoints=(*current.checkpoints, preparing),
+                checkpoint_runtime=(
+                    *current.checkpoint_runtime,
+                    CheckpointRuntime(checkpoint_id),
+                ),
+            )
+
+        reserved = self.store.mutate(workspace_id, expected_revision, reserve)
+        self._controller_checkpoint_hook("metadata_created")
+        directory = self.store.checkpoint_directory(workspace_id, checkpoint_id)
+        try:
+            directory.mkdir(mode=0o700)
+            tree = directory / "tree"
+            tree.mkdir(mode=0o700)
+            copied = backend.project(self.store.tree_directory(workspace_id), tree)
+            self._controller_checkpoint_hook("payload_written")
+            if copied.manifest != observed.manifest:
+                raise WorkspaceConflictError("workspace changed during checkpoint creation")
+            backend.write_manifest(directory / "manifest.json", copied.manifest)
+            backend.verify_checkpoint_payload(tree, copied.manifest)
+            self._controller_checkpoint_hook("payload_verified")
+            backend.finalize_checkpoint(tree)
+
+            def finalize(current: WorkspaceRecord) -> WorkspaceRecord:
+                if (
+                    current.lifecycle is not WorkspaceLifecycle.LEASED
+                    or current.lease is None
+                    or current.lease.lease_id != lease_id
+                    or current.lease.owner_id != owner_id
+                ):
+                    raise WorkspaceServiceError("controller workspace lease changed")
+                descriptor = replace(
+                    preparing,
+                    lifecycle=CheckpointLifecycle.FINALIZED_UNCOMMITTED,
+                    safe_metadata=(
+                        *metadata,
+                        ("controller_finalized_at_utc", now),
+                    ),
+                )
+                descriptors = tuple(
+                    descriptor if item.checkpoint_id == checkpoint_id else item
+                    for item in current.checkpoints
+                )
+                runtime = tuple(
+                    replace(
+                        item,
+                        integrity_status=IntegrityStatus.VERIFIED,
+                        last_verified_at_utc=now,
+                    )
+                    if item.checkpoint_id == checkpoint_id
+                    else item
+                    for item in current.checkpoint_runtime
+                )
+                replacement = replace(
+                    current,
+                    revision=current.revision + 1,
+                    reserved_bytes=(
+                        current.reserved_bytes
+                        - transient_reservation
+                        + copied.manifest.projected_bytes
+                        + manifest_bytes
+                    ),
+                    current_tree_fingerprint=copied.manifest.tree_fingerprint,
+                    checkpoints=descriptors,
+                    checkpoint_runtime=runtime,
+                )
+                return self._record_event(
+                    replacement,
+                    WorkspaceEventKind.CHECKPOINT_CREATED,
+                    now,
+                    checkpoint_id,
+                )
+
+            final = self.store.mutate(workspace_id, reserved.revision, finalize)
+            self._controller_checkpoint_hook("finalized")
+            return WorkspaceOperationOutcome(
+                final,
+                (
+                    self._receipt(
+                        final,
+                        WorkspaceEventKind.CHECKPOINT_CREATED,
+                        checkpoint_id,
+                        now,
+                    ),
+                ),
+            )
+        except Exception:
+            self.store.delete_path_safely(directory)
+            retired_at = self._now(reserved.created_at_utc)
+
+            def fail(current: WorkspaceRecord) -> WorkspaceRecord:
+                descriptors = tuple(
+                    replace(
+                        item,
+                        lifecycle=CheckpointLifecycle.RETIRED_UNCOMMITTED,
+                        safe_metadata=(
+                            *item.safe_metadata,
+                            (
+                                "controller_retirement_reason",
+                                ControllerCheckpointRetirementReason.INCOMPLETE_PREPARATION.value,
+                            ),
+                            (
+                                "controller_retirement_reserved_bytes",
+                                str(transient_reservation),
+                            ),
+                            ("controller_retirement_started_at_utc", retired_at),
+                        ),
+                    )
+                    if item.checkpoint_id == checkpoint_id
+                    else item
+                    for item in current.checkpoints
+                )
+                return replace(
+                    current,
+                    revision=current.revision + 1,
+                    checkpoints=descriptors,
+                )
+
+            failed = self.store.mutate(workspace_id, reserved.revision, fail)
+            self.retire_controller_checkpoint(
+                workspace_id,
+                checkpoint_id,
+                expected_revision=failed.revision,
+                intent_fingerprint=intent_fingerprint,
+                attempt_id=attempt_id,
+                iteration_sequence=iteration_sequence,
+                resulting_tree_fingerprint=expected_current_fingerprint,
+                reason=ControllerCheckpointRetirementReason.INCOMPLETE_PREPARATION,
+            )
+            raise
+
+    def mark_controller_checkpoint_committed(
+        self,
+        workspace_id: str,
+        checkpoint_id: str,
+        *,
+        expected_revision: int,
+        lease_id: str,
+        owner_id: str,
+        intent_fingerprint: str,
+        attempt_id: str,
+        iteration_sequence: int,
+        resulting_tree_fingerprint: str,
+    ) -> WorkspaceRecord:
+        """Mark workspace classification after exact run commit evidence is durable."""
+
+        validate_sha256(intent_fingerprint, "controller checkpoint intent")
+        validate_sha256(resulting_tree_fingerprint, "controller committed tree")
+        observed_record = self.store.read(workspace_id)
+        if observed_record.revision != expected_revision:
+            raise WorkspaceConflictError("workspace revision changed before commitment")
+        observed_descriptor, _ = self._checkpoint(observed_record, checkpoint_id)
+        if observed_descriptor.lifecycle is CheckpointLifecycle.COMMITTED:
+            metadata = self._controller_checkpoint_metadata(observed_descriptor)
+            if (
+                metadata["intent_fingerprint"] != intent_fingerprint
+                or metadata["attempt_id"] != attempt_id
+                or metadata["iteration_sequence"] != iteration_sequence
+                or observed_descriptor.expected_tree_fingerprint
+                != resulting_tree_fingerprint
+            ):
+                raise WorkspaceServiceError("controller commitment evidence mismatch")
+            return observed_record
+
+        def commit(current: WorkspaceRecord) -> WorkspaceRecord:
+            if (
+                current.lifecycle is not WorkspaceLifecycle.LEASED
+                or current.lease is None
+                or current.lease.lease_id != lease_id
+                or current.lease.owner_id != owner_id
+            ):
+                raise WorkspaceServiceError("controller commitment requires its workspace lease")
+            descriptor, _ = self._checkpoint(current, checkpoint_id)
+            metadata = self._controller_checkpoint_metadata(descriptor)
+            expected = (
+                intent_fingerprint,
+                attempt_id,
+                iteration_sequence,
+                resulting_tree_fingerprint,
+            )
+            observed = (
+                metadata["intent_fingerprint"],
+                metadata["attempt_id"],
+                metadata["iteration_sequence"],
+                descriptor.expected_tree_fingerprint,
+            )
+            if observed != expected:
+                raise WorkspaceServiceError("controller commitment evidence mismatch")
+            if descriptor.lifecycle is not CheckpointLifecycle.FINALIZED_UNCOMMITTED:
+                raise WorkspaceServiceError("controller checkpoint is not committable")
+            descriptors = tuple(
+                replace(item, lifecycle=CheckpointLifecycle.COMMITTED)
+                if item.checkpoint_id == checkpoint_id
+                else item
+                for item in current.checkpoints
+            )
+            now = self._now(current.created_at_utc)
+            return self._record_event(
+                replace(current, revision=current.revision + 1, checkpoints=descriptors),
+                WorkspaceEventKind.CONTROLLER_CHECKPOINT_COMMITTED,
+                now,
+                checkpoint_id,
+            )
+
+        return self.store.mutate(workspace_id, expected_revision, commit)
+
+    def recover_preparing_controller_checkpoint(
+        self,
+        workspace_id: str,
+        checkpoint_id: str,
+        *,
+        expected_revision: int,
+        intent_fingerprint: str,
+        attempt_id: str,
+        iteration_sequence: int,
+    ) -> WorkspaceOperationOutcome:
+        """Complete an exact preparing payload only when its integrity is provable."""
+
+        record = self.store.read(workspace_id)
+        if record.revision != expected_revision:
+            raise WorkspaceConflictError("workspace revision changed before checkpoint recovery")
+        descriptor, _ = self._checkpoint(record, checkpoint_id)
+        metadata = self._controller_checkpoint_metadata(descriptor)
+        if (
+            metadata["intent_fingerprint"] != intent_fingerprint
+            or metadata["attempt_id"] != attempt_id
+            or metadata["iteration_sequence"] != iteration_sequence
+        ):
+            raise WorkspaceServiceError("preparing checkpoint identity mismatch")
+        if descriptor.lifecycle in {
+            CheckpointLifecycle.FINALIZED_UNCOMMITTED,
+            CheckpointLifecycle.COMMITTED,
+        }:
+            return WorkspaceOperationOutcome(record, ())
+        if descriptor.lifecycle is not CheckpointLifecycle.PREPARING:
+            raise WorkspaceServiceError("controller checkpoint is not preparing")
+        directory = self.store.checkpoint_directory(workspace_id, checkpoint_id)
+        backend = SnapshotBackend(record.limits)
+        manifest = backend.read_manifest(directory / "manifest.json")
+        if (
+            manifest.manifest_sha256 != descriptor.manifest_sha256
+            or manifest.tree_fingerprint != descriptor.expected_tree_fingerprint
+        ):
+            raise WorkspaceServiceError("preparing checkpoint manifest is inconsistent")
+        backend.verify_checkpoint_payload(directory / "tree", manifest)
+        backend.finalize_checkpoint(directory / "tree")
+        now = self._now(record.created_at_utc)
+
+        def finalize(current: WorkspaceRecord) -> WorkspaceRecord:
+            target, _ = self._checkpoint(current, checkpoint_id)
+            if target.lifecycle is not CheckpointLifecycle.PREPARING:
+                raise WorkspaceServiceError("preparing checkpoint state changed")
+            finalized = replace(
+                target,
+                lifecycle=CheckpointLifecycle.FINALIZED_UNCOMMITTED,
+                safe_metadata=(
+                    *target.safe_metadata,
+                    ("controller_finalized_at_utc", now),
+                ),
+            )
+            descriptors = tuple(
+                finalized if item.checkpoint_id == checkpoint_id else item
+                for item in current.checkpoints
+            )
+            runtime = tuple(
+                replace(
+                    item,
+                    integrity_status=IntegrityStatus.VERIFIED,
+                    last_verified_at_utc=now,
+                )
+                if item.checkpoint_id == checkpoint_id
+                else item
+                for item in current.checkpoint_runtime
+            )
+            replacement = replace(
+                current,
+                revision=current.revision + 1,
+                reserved_bytes=(
+                    current.reserved_bytes
+                    - metadata["transient_reserved_bytes"]
+                    + metadata["persistent_reserved_bytes"]
+                ),
+                checkpoints=descriptors,
+                checkpoint_runtime=runtime,
+            )
+            return self._record_event(
+                replacement,
+                WorkspaceEventKind.CHECKPOINT_CREATED,
+                now,
+                checkpoint_id,
+            )
+
+        final = self.store.mutate(workspace_id, expected_revision, finalize)
+        return WorkspaceOperationOutcome(
+            final,
+            (
+                self._receipt(
+                    final,
+                    WorkspaceEventKind.CHECKPOINT_CREATED,
+                    checkpoint_id,
+                    now,
+                ),
+            ),
+        )
+
+    def retire_controller_checkpoint(
+        self,
+        workspace_id: str,
+        checkpoint_id: str,
+        *,
+        expected_revision: int,
+        intent_fingerprint: str,
+        attempt_id: str,
+        iteration_sequence: int,
+        resulting_tree_fingerprint: str,
+        reason: ControllerCheckpointRetirementReason,
+    ) -> WorkspaceRecord:
+        """Durably retire one proven, resolved, uncommitted controller checkpoint."""
+
+        if not isinstance(reason, ControllerCheckpointRetirementReason):
+            raise WorkspaceValidationError("controller retirement reason must be fixed")
+        record = self.store.read(workspace_id)
+        if record.revision != expected_revision:
+            raise WorkspaceConflictError("workspace revision changed before retirement")
+        descriptor, _ = self._checkpoint(record, checkpoint_id)
+        if descriptor.kind is CheckpointKind.ORIGIN:
+            raise WorkspaceServiceError("origin checkpoint cannot be retired")
+        metadata = self._controller_checkpoint_metadata(descriptor)
+        if (
+            metadata["intent_fingerprint"] != intent_fingerprint
+            or metadata["attempt_id"] != attempt_id
+            or metadata["iteration_sequence"] != iteration_sequence
+            or descriptor.expected_tree_fingerprint != resulting_tree_fingerprint
+        ):
+            raise WorkspaceServiceError("controller retirement evidence mismatch")
+        if descriptor.lifecycle is CheckpointLifecycle.COMMITTED:
+            raise WorkspaceServiceError("committed checkpoint cannot be retired")
+        now = self._now(record.created_at_utc)
+        current = record
+        if descriptor.lifecycle is not CheckpointLifecycle.RETIRED_UNCOMMITTED:
+            if descriptor.lifecycle not in {
+                CheckpointLifecycle.PREPARING,
+                CheckpointLifecycle.FINALIZED_UNCOMMITTED,
+            }:
+                raise WorkspaceServiceError("controller checkpoint is not retireable")
+            release_bytes = (
+                metadata["transient_reserved_bytes"]
+                if descriptor.lifecycle is CheckpointLifecycle.PREPARING
+                else metadata["persistent_reserved_bytes"]
+            )
+            retirement_metadata = (
+                *descriptor.safe_metadata,
+                ("controller_retirement_reason", reason.value),
+                ("controller_retirement_reserved_bytes", str(release_bytes)),
+                ("controller_retirement_started_at_utc", now),
+            )
+
+            def begin(value: WorkspaceRecord) -> WorkspaceRecord:
+                target, _ = self._checkpoint(value, checkpoint_id)
+                if target.lifecycle is CheckpointLifecycle.COMMITTED:
+                    raise WorkspaceServiceError("committed checkpoint cannot be retired")
+                descriptors = tuple(
+                    replace(
+                        item,
+                        lifecycle=CheckpointLifecycle.RETIRED_UNCOMMITTED,
+                        safe_metadata=retirement_metadata,
+                    )
+                    if item.checkpoint_id == checkpoint_id
+                    else item
+                    for item in value.checkpoints
+                )
+                return replace(value, revision=value.revision + 1, checkpoints=descriptors)
+
+            current = self.store.mutate(workspace_id, expected_revision, begin)
+            self._controller_checkpoint_hook("retirement_started")
+        descriptor, _ = self._checkpoint(current, checkpoint_id)
+        metadata = self._controller_checkpoint_metadata(descriptor)
+        directory = self.store.checkpoint_directory(workspace_id, checkpoint_id)
+        self.store.delete_path_safely(directory)
+        self._controller_checkpoint_hook("retirement_payload_deleted")
+        retired_at = self._now(current.created_at_utc)
+        summary = RetiredControllerCheckpointSummary(
+            checkpoint_id=checkpoint_id,
+            intent_fingerprint=intent_fingerprint,
+            attempt_id=attempt_id,
+            iteration_sequence=iteration_sequence,
+            created_at_utc=descriptor.created_at_utc,
+            finalized_at_utc=metadata.get("finalized_at_utc"),
+            retired_at_utc=retired_at,
+            resulting_tree_fingerprint=resulting_tree_fingerprint,
+            reason=ControllerCheckpointRetirementReason(
+                metadata["retirement_reason"]
+            ),
+        )
+
+        def finish(value: WorkspaceRecord) -> WorkspaceRecord:
+            target, _ = self._checkpoint(value, checkpoint_id)
+            if target.lifecycle is not CheckpointLifecycle.RETIRED_UNCOMMITTED:
+                raise WorkspaceServiceError("checkpoint retirement state changed")
+            if directory.exists():
+                raise WorkspaceServiceError("checkpoint payload cleanup is incomplete")
+            recent = (*value.recent_retired_controller_checkpoints, summary)
+            archive = value.retired_controller_checkpoint_archive
+            if len(recent) > MAX_RECENT_RETIRED_CONTROLLER_CHECKPOINTS:
+                oldest = recent[0]
+                digest = hashlib.sha256(
+                    RETIRED_CONTROLLER_CHECKPOINT_ARCHIVE_DOMAIN
+                    + bytes.fromhex(archive.cumulative_sha256)
+                    + canonical_json_bytes(oldest.to_dict())
+                ).hexdigest()
+                archive = RetiredControllerCheckpointArchive(
+                    archive.archived_count + 1,
+                    digest,
+                )
+                recent = recent[1:]
+            replacement = replace(
+                value,
+                revision=value.revision + 1,
+                reserved_bytes=(
+                    value.reserved_bytes - metadata["retirement_reserved_bytes"]
+                ),
+                checkpoints=tuple(
+                    item for item in value.checkpoints if item.checkpoint_id != checkpoint_id
+                ),
+                checkpoint_runtime=tuple(
+                    item
+                    for item in value.checkpoint_runtime
+                    if item.checkpoint_id != checkpoint_id
+                ),
+                retired_controller_checkpoint_archive=archive,
+                recent_retired_controller_checkpoints=recent,
+            )
+            return self._record_event(
+                replacement,
+                WorkspaceEventKind.CONTROLLER_CHECKPOINT_RETIRED,
+                retired_at,
+                checkpoint_id,
+            )
+
+        return self.store.mutate(workspace_id, current.revision, finish)
+
+    @staticmethod
+    def _controller_checkpoint_metadata(
+        descriptor: CheckpointDescriptor,
+    ) -> dict[str, object]:
+        values = dict(descriptor.safe_metadata)
+        required = {
+            "controller_attempt_id",
+            "controller_intent_sha256",
+            "controller_iteration_sequence",
+            "controller_persistent_reserved_bytes",
+            "controller_transient_reserved_bytes",
+        }
+        if not required.issubset(values):
+            raise WorkspaceServiceError("checkpoint is not a controller checkpoint")
+        try:
+            iteration = int(values["controller_iteration_sequence"])
+            persistent = int(values["controller_persistent_reserved_bytes"])
+            transient = int(values["controller_transient_reserved_bytes"])
+            retirement_reserved = int(values.get("controller_retirement_reserved_bytes", "0"))
+        except (TypeError, ValueError) as exc:
+            raise WorkspaceServiceError("controller checkpoint metadata is invalid") from exc
+        validate_uuid(values["controller_attempt_id"], "controller checkpoint attempt ID")
+        validate_sha256(values["controller_intent_sha256"], "controller checkpoint intent")
+        return {
+            "attempt_id": values["controller_attempt_id"],
+            "intent_fingerprint": values["controller_intent_sha256"],
+            "iteration_sequence": iteration,
+            "persistent_reserved_bytes": persistent,
+            "transient_reserved_bytes": transient,
+            "finalized_at_utc": values.get("controller_finalized_at_utc"),
+            "retirement_reason": values.get("controller_retirement_reason"),
+            "retirement_reserved_bytes": retirement_reserved,
+        }
+
     def restore_workspace(
         self,
         workspace_id: str,
@@ -633,7 +1367,10 @@ class WorkspaceService:
         record = self.store.read(workspace_id)
         descriptor, runtime = self._checkpoint(record, checkpoint_id)
         self._require_ready(record)
-        if descriptor.lifecycle is not CheckpointLifecycle.FINALIZED:
+        if descriptor.lifecycle not in {
+            CheckpointLifecycle.FINALIZED,
+            CheckpointLifecycle.COMMITTED,
+        }:
             raise WorkspaceServiceError("restore requires a finalized checkpoint")
         if runtime.integrity_status is not IntegrityStatus.VERIFIED:
             raise WorkspaceServiceError("restore requires verified checkpoint integrity")

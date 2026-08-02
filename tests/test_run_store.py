@@ -264,7 +264,7 @@ def test_state_size_limit_and_worst_case_legal_shape(tmp_path: Path) -> None:
     assert len(record.state.recent_approvals) == 128
     assert record.state.approval_archive.archived_count == 1
     assert record.state.approval_archive.cumulative_sha256 != APPROVAL_ARCHIVE_INITIAL_HEX
-    assert persistent_store.serialized_size(record) == 461_865
+    assert persistent_store.serialized_size(record) == 461_955
     assert 461_865 < MAX_STATE_BYTES
 
 

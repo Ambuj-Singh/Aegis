@@ -14,8 +14,15 @@ FORMAT_VERSION = 1
 WORKSPACE_POLICY_VERSION = 1
 TREE_FINGERPRINT_DOMAIN = b"AEGIS-WORKSPACE-TREE-V1\x00"
 OPERATION_FINGERPRINT_DOMAIN = b"AEGIS-WORKSPACE-OPERATION-V1\x00"
+CHANGED_RESOURCE_DOMAIN = b"AEGIS-CONTROLLER-CHANGED-RESOURCE-V1\x00"
 CATALOG_ARCHIVE_DOMAIN = b"AEGIS-WORKSPACE-CATALOG-ARCHIVE-V1\x00"
+RETIRED_CONTROLLER_CHECKPOINT_ARCHIVE_DOMAIN = (
+    b"AEGIS-RETIRED-CONTROLLER-CHECKPOINT-ARCHIVE-V1\x00"
+)
 CATALOG_ARCHIVE_INITIAL_HEX = hashlib.sha256(CATALOG_ARCHIVE_DOMAIN).hexdigest()
+RETIRED_CONTROLLER_CHECKPOINT_ARCHIVE_INITIAL_HEX = hashlib.sha256(
+    RETIRED_CONTROLLER_CHECKPOINT_ARCHIVE_DOMAIN
+).hexdigest()
 
 MAX_WORKSPACES = 128
 MAX_RECENT_DISCARDED_WORKSPACES = 128
@@ -39,6 +46,7 @@ MAX_CATALOG_ARCHIVE_SUMMARY_BYTES = 2 * 1024
 MAX_SAFE_METADATA_FIELDS = 16
 MAX_SAFE_METADATA_KEY_BYTES = 64
 MAX_SAFE_METADATA_VALUE_BYTES = 256
+MAX_RECENT_RETIRED_CONTROLLER_CHECKPOINTS = 16
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -73,6 +81,9 @@ class CheckpointKind(StrEnum):
 class CheckpointLifecycle(StrEnum):
     PREPARING = "preparing"
     FINALIZED = "finalized"
+    FINALIZED_UNCOMMITTED = "finalized_uncommitted"
+    COMMITTED = "committed"
+    RETIRED_UNCOMMITTED = "retired_uncommitted"
     FAILED = "failed"
     PAYLOAD_DISCARDED = "payload_discarded"
 
@@ -115,6 +126,69 @@ class WorkspaceEventKind(StrEnum):
     RESTORE_REQUESTED = "restore_requested"
     RESTORE_COMPLETED = "restore_completed"
     WORKSPACE_DISCARDED = "workspace_discarded"
+    LEASE_RECOVERED = "lease_recovered"
+    CONTROLLER_CHECKPOINT_COMMITTED = "controller_checkpoint_committed"
+    CONTROLLER_CHECKPOINT_RETIRED = "controller_checkpoint_retired"
+
+
+class ControllerCheckpointRetirementReason(StrEnum):
+    ATTEMPT_RESOLVED_UNCOMMITTED = "attempt_resolved_uncommitted"
+    INCOMPLETE_PREPARATION = "incomplete_preparation"
+
+
+@dataclass(frozen=True, slots=True)
+class RetiredControllerCheckpointSummary:
+    checkpoint_id: str
+    intent_fingerprint: str
+    attempt_id: str
+    iteration_sequence: int
+    created_at_utc: str
+    finalized_at_utc: str | None
+    retired_at_utc: str
+    resulting_tree_fingerprint: str
+    reason: ControllerCheckpointRetirementReason
+
+    def __post_init__(self) -> None:
+        validate_uuid(self.checkpoint_id, "retired checkpoint ID")
+        validate_uuid(self.attempt_id, "retired attempt ID")
+        validate_sha256(self.intent_fingerprint, "retired checkpoint intent")
+        validate_sha256(self.resulting_tree_fingerprint, "retired checkpoint tree")
+        _positive_int(self.iteration_sequence, "retired checkpoint iteration")
+        validate_timestamp(self.created_at_utc, "retired checkpoint creation")
+        if self.finalized_at_utc is not None:
+            validate_timestamp(self.finalized_at_utc, "retired checkpoint finalization")
+        validate_timestamp(self.retired_at_utc, "retired checkpoint retirement")
+        if not isinstance(self.reason, ControllerCheckpointRetirementReason):
+            raise WorkspaceValidationError("checkpoint retirement reason must be fixed")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempt_id": self.attempt_id,
+            "checkpoint_id": self.checkpoint_id,
+            "created_at_utc": self.created_at_utc,
+            "finalized_at_utc": self.finalized_at_utc,
+            "intent_fingerprint": self.intent_fingerprint,
+            "iteration_sequence": self.iteration_sequence,
+            "reason": self.reason.value,
+            "resulting_tree_fingerprint": self.resulting_tree_fingerprint,
+            "retired_at_utc": self.retired_at_utc,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RetiredControllerCheckpointArchive:
+    archived_count: int
+    cumulative_sha256: str
+
+    def __post_init__(self) -> None:
+        _bounded_count(self.archived_count, "retired checkpoint archive count", 2**63 - 1)
+        validate_sha256(self.cumulative_sha256, "retired checkpoint archive digest")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "archived_count": self.archived_count,
+            "cumulative_sha256": self.cumulative_sha256,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,6 +455,10 @@ class WorkspaceRecord:
     discard_transaction: DiscardTransaction | None
     audit: tuple[WorkspaceAuditEvent, ...]
     next_audit_sequence: int
+    retired_controller_checkpoint_archive: RetiredControllerCheckpointArchive
+    recent_retired_controller_checkpoints: tuple[
+        RetiredControllerCheckpointSummary, ...
+    ]
 
     def __post_init__(self) -> None:
         validate_uuid(self.workspace_id, "workspace ID")
@@ -458,6 +536,19 @@ class WorkspaceRecord:
             raise WorkspaceValidationError("too many workspace audit events")
         if self.next_audit_sequence < len(self.audit) + 1:
             raise WorkspaceValidationError("workspace audit sequence is inconsistent")
+        if not isinstance(
+            self.retired_controller_checkpoint_archive,
+            RetiredControllerCheckpointArchive,
+        ):
+            raise WorkspaceValidationError("retired checkpoint archive must be typed")
+        if (
+            len(self.recent_retired_controller_checkpoints)
+            > MAX_RECENT_RETIRED_CONTROLLER_CHECKPOINTS
+        ):
+            raise WorkspaceValidationError("too many recent retired checkpoints")
+        retired_ids = [item.checkpoint_id for item in self.recent_retired_controller_checkpoints]
+        if len(retired_ids) != len(set(retired_ids)):
+            raise WorkspaceValidationError("duplicate recent retired checkpoint")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -487,6 +578,12 @@ class WorkspaceRecord:
             "source_identity": self.source_identity.to_dict(),
             "source_path": self.source_path,
             "workspace_id": self.workspace_id,
+            "retired_controller_checkpoint_archive": (
+                self.retired_controller_checkpoint_archive.to_dict()
+            ),
+            "recent_retired_controller_checkpoints": [
+                item.to_dict() for item in self.recent_retired_controller_checkpoints
+            ],
         }
 
 
@@ -534,6 +631,33 @@ class VerificationResult:
 class WorkspaceOperationOutcome:
     record: WorkspaceRecord
     receipts: tuple[WorkspaceReceipt, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceTreeCapture:
+    workspace_id: str
+    workspace_revision: int
+    tree_fingerprint: str
+    measured_written_bytes: int
+    changed_resource_fingerprints: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        validate_uuid(self.workspace_id, "capture workspace ID")
+        _positive_int(self.workspace_revision, "capture workspace revision")
+        validate_sha256(self.tree_fingerprint, "capture tree fingerprint")
+        _bounded_count(
+            self.measured_written_bytes,
+            "capture written bytes",
+            MAX_PROJECTION_BYTES,
+        )
+        if len(self.changed_resource_fingerprints) > MAX_PROJECTED_FILES:
+            raise WorkspaceValidationError("too many captured changed resources")
+        if len(set(self.changed_resource_fingerprints)) != len(
+            self.changed_resource_fingerprints
+        ):
+            raise WorkspaceValidationError("duplicate captured changed resource")
+        for fingerprint in self.changed_resource_fingerprints:
+            validate_sha256(fingerprint, "captured changed resource")
 
 
 @dataclass(frozen=True, slots=True)

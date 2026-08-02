@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import os
 from pathlib import Path
@@ -71,6 +71,52 @@ def tree_digest(root: Path) -> dict[str, tuple[str, int, int]]:
                 state.st_mtime_ns,
             )
     return result
+
+
+def test_stale_workspace_lease_recovery_is_explicit_cas_and_receipted(
+    tmp_path: Path,
+) -> None:
+    clock = [NOW]
+    values = iter(UUID(int=value) for value in range(1, 1000))
+    service = WorkspaceService(
+        WorkspaceStore(tmp_path / "state"),
+        clock=lambda: clock[0],
+        uuid_factory=values.__next__,
+        nonce_factory=lambda: "1" * 64,
+    )
+    workspace = service.create_workspace(RUN_ID, source_tree(tmp_path)).record
+    leased = service.acquire_lease(
+        workspace.workspace_id,
+        expected_revision=workspace.revision,
+        owner_id="controller-owner",
+        duration_seconds=1,
+    )
+    with pytest.raises(WorkspaceServiceError, match="not stale"):
+        service.recover_stale_lease(
+            workspace.workspace_id,
+            expected_revision=leased.revision,
+            expected_lease_id=leased.lease.lease_id,
+            expected_owner_id=leased.lease.owner_id,
+        )
+    assert service.store.read(workspace.workspace_id).revision == leased.revision
+    clock[0] += timedelta(seconds=1)
+    with pytest.raises(WorkspaceServiceError, match="identity mismatch"):
+        service.recover_stale_lease(
+            workspace.workspace_id,
+            expected_revision=leased.revision,
+            expected_lease_id=leased.lease.lease_id,
+            expected_owner_id="other-owner",
+        )
+    recovered = service.recover_stale_lease(
+        workspace.workspace_id,
+        expected_revision=leased.revision,
+        expected_lease_id=leased.lease.lease_id,
+        expected_owner_id=leased.lease.owner_id,
+    )
+    assert recovered.record.lifecycle is WorkspaceLifecycle.READY
+    assert recovered.record.lease is None
+    assert recovered.record.revision == leased.revision + 1
+    assert recovered.receipts[0].kind.value == "lease_recovered"
 
 
 def test_create_keeps_source_unchanged_and_payload_inodes_independent(tmp_path: Path) -> None:

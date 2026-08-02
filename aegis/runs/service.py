@@ -17,6 +17,7 @@ from aegis.runs.models import (
     MAX_ACTION_METADATA_BYTES,
     MAX_APPROVAL_LIFETIME_SECONDS,
     MAX_CHANGED_FINGERPRINTS,
+    MAX_CONTROLLER_COMMITS,
     MAX_COUNTERS,
     MAX_CRITERIA,
     MAX_GRANTS,
@@ -43,6 +44,8 @@ from aegis.runs.models import (
     BudgetLimits,
     BudgetUsage,
     ControlIntent,
+    ControllerAttempt,
+    ControllerCommitEvidence,
     CriterionEvaluation,
     CriterionStatus,
     FINAL_APPROVAL_STATUSES,
@@ -64,7 +67,12 @@ from aegis.runs.models import (
     validate_text,
     MAX_GOAL_BYTES,
 )
-from aegis.runs.store import RunConflictError, RunStore, canonical_json_bytes
+from aegis.runs.store import (
+    RunConflictError,
+    RunStore,
+    canonical_json_bytes,
+    canonical_run_id,
+)
 
 
 UTC_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -198,6 +206,9 @@ class RunService:
             recent_audit=(audit,),
             next_audit_sequence=2,
             next_progress_iteration=1,
+            controller_attempt=None,
+            last_resolved_controller_attempt=None,
+            controller_commits=(),
         )
         record = RunRecord(specification, state)
         self.store.create(record)
@@ -253,6 +264,10 @@ class RunService:
             WorkspaceEventKind.WORKSPACE_DISCARDED: (
                 AuditEventType.WORKSPACE_DISCARDED,
                 ReasonCode.WORKSPACE_DISCARDED,
+            ),
+            WorkspaceEventKind.LEASE_RECOVERED: (
+                AuditEventType.WORKSPACE_LEASE_RECOVERED,
+                ReasonCode.WORKSPACE_LEASE_RECOVERED,
             ),
         }
         event_type, reason = mappings[receipt.kind]
@@ -355,6 +370,207 @@ class RunService:
                 lease_renewal_seconds=duration_seconds,
             ),
         )
+
+    def release_lease(
+        self,
+        run_id: str,
+        *,
+        expected_revision: int,
+        lease_id: str,
+        owner_id: str,
+    ) -> RunRecord:
+        """End a synchronous controller invocation without implying completion."""
+
+        def update(record: RunRecord) -> RunRecord:
+            state = record.state
+            if state.lifecycle is not Lifecycle.RUNNING:
+                raise RunServiceError("run lease release requires a running run")
+            if state.controller_attempt is not None:
+                raise RunServiceError("run lease cannot be released with a pending attempt")
+            self._validate_lease_identity(state, lease_id, owner_id)
+            now_dt, now = self._now_parts(state.last_accepted_clock_utc)
+            usage = self._accrue_runtime(record, now_dt)
+            return self._replace_with_audit(
+                record,
+                timestamp=now,
+                actor=ActorCategory.CONTROLLER,
+                event_type=AuditEventType.LEASE_RELEASED,
+                reason=ReasonCode.PAUSE_ACKNOWLEDGED,
+                lifecycle=Lifecycle.PAUSED,
+                block_reason=None,
+                control_intent=ControlIntent.NONE,
+                budget_usage=usage,
+                running_interval_started_at_utc=None,
+                last_accepted_clock_utc=now,
+                lease=None,
+            )
+
+        return self.store.mutate(run_id, expected_revision, update)
+
+    def begin_controller_attempt(
+        self,
+        run_id: str,
+        *,
+        expected_revision: int,
+        lease_id: str,
+        owner_id: str,
+        invocation_id: str,
+        workspace_id: str,
+        source_identity_sha256: str,
+        baseline_checkpoint_id: str,
+        baseline_tree_fingerprint: str,
+    ) -> RunRecord:
+        """Charge and persist one controller attempt before workspace mutation."""
+
+        for value in (invocation_id, workspace_id, baseline_checkpoint_id):
+            canonical_run_id(value)
+        validate_sha256(source_identity_sha256, "controller source identity")
+        validate_sha256(baseline_tree_fingerprint, "controller baseline tree")
+
+        def update(record: RunRecord) -> RunRecord:
+            state = record.state
+            if state.lifecycle is not Lifecycle.RUNNING:
+                raise RunServiceError("controller attempt requires a running run")
+            self._validate_lease_identity(state, lease_id, owner_id)
+            if state.controller_attempt is not None:
+                raise RunServiceError("run already has a pending controller attempt")
+            if state.last_resolved_controller_attempt is not None:
+                raise RunServiceError("resolved controller attempt requires checkpoint reconciliation")
+            now_dt, now = self._now_parts(state.last_accepted_clock_utc)
+            if now_dt > self._parse_timestamp(state.lease.expires_at_utc):  # type: ignore[union-attr]
+                raise LeaseMismatchError("worker lease is stale; explicit recovery is required")
+            usage = self._accrue_runtime(record, now_dt)
+            usage = self._apply_budget_deltas(
+                usage,
+                BudgetDeltas(iterations=1),
+                record.specification.budget_limits,
+            )
+            revision = state.revision + 1
+            attempt = ControllerAttempt(
+                attempt_id=str(self._new_uuid("controller attempt ID")),
+                invocation_id=invocation_id,
+                sequence=usage.iterations,
+                workspace_id=workspace_id,
+                source_identity_sha256=source_identity_sha256,
+                baseline_checkpoint_id=baseline_checkpoint_id,
+                baseline_tree_fingerprint=baseline_tree_fingerprint,
+                started_at_utc=now,
+                started_run_revision=revision,
+            )
+            replacement = replace(
+                state,
+                budget_usage=usage,
+                running_interval_started_at_utc=now,
+                last_accepted_clock_utc=now,
+                controller_attempt=attempt,
+            )
+            return self._replace_with_audit_state(
+                record,
+                replacement,
+                timestamp=now,
+                actor=ActorCategory.CONTROLLER,
+                event_type=AuditEventType.SAFE_POINT_RECORDED,
+                reason=ReasonCode.CONTROLLER_SAFE_POINT,
+            )
+
+        return self.store.mutate(run_id, expected_revision, update)
+
+    def stage_controller_attempt(
+        self,
+        run_id: str,
+        *,
+        expected_revision: int,
+        lease_id: str,
+        owner_id: str,
+        attempt_id: str,
+        resulting_tree_fingerprint: str,
+        checkpoint_intent_fingerprint: str,
+        measured_written_bytes: int,
+        changed_resource_fingerprints: tuple[str, ...],
+    ) -> RunRecord:
+        """Persist Aegis-measured workspace evidence before checkpoint creation."""
+
+        canonical_run_id(attempt_id)
+        validate_sha256(resulting_tree_fingerprint, "controller resulting tree")
+        validate_sha256(checkpoint_intent_fingerprint, "controller checkpoint intent")
+
+        def update(record: RunRecord) -> RunRecord:
+            state = record.state
+            self._validate_lease_identity(state, lease_id, owner_id)
+            attempt = state.controller_attempt
+            if attempt is None or attempt.attempt_id != attempt_id:
+                raise RunServiceError("controller attempt identity mismatch")
+            if attempt.resulting_tree_fingerprint is not None:
+                expected = (
+                    attempt.resulting_tree_fingerprint,
+                    attempt.checkpoint_intent_fingerprint,
+                    attempt.measured_written_bytes,
+                    attempt.changed_resource_fingerprints,
+                )
+                supplied = (
+                    resulting_tree_fingerprint,
+                    checkpoint_intent_fingerprint,
+                    measured_written_bytes,
+                    changed_resource_fingerprints,
+                )
+                if supplied != expected:
+                    raise RunServiceError("staged controller evidence is immutable")
+                return record
+            now = self._now(state.last_accepted_clock_utc)
+            staged = replace(
+                attempt,
+                resulting_tree_fingerprint=resulting_tree_fingerprint,
+                checkpoint_intent_fingerprint=checkpoint_intent_fingerprint,
+                measured_written_bytes=measured_written_bytes,
+                changed_resource_fingerprints=changed_resource_fingerprints,
+            )
+            return self._replace_with_audit_state(
+                record,
+                replace(
+                    state,
+                    last_accepted_clock_utc=now,
+                    controller_attempt=staged,
+                ),
+                timestamp=now,
+                actor=ActorCategory.CONTROLLER,
+                event_type=AuditEventType.SAFE_POINT_RECORDED,
+                reason=ReasonCode.CONTROLLER_SAFE_POINT,
+            )
+
+        return self.store.mutate_optional(run_id, expected_revision, update)
+
+    def clear_resolved_controller_attempt(
+        self,
+        run_id: str,
+        *,
+        expected_revision: int,
+        attempt_id: str,
+    ) -> RunRecord:
+        """Clear bounded resolved-attempt evidence after workspace retirement is durable."""
+
+        canonical_run_id(attempt_id)
+
+        def update(record: RunRecord) -> RunRecord:
+            resolved = record.state.last_resolved_controller_attempt
+            if resolved is None:
+                return record
+            if resolved.attempt_id != attempt_id:
+                raise RunServiceError("resolved controller attempt identity mismatch")
+            now = self._now(record.state.last_accepted_clock_utc)
+            return self._replace_with_audit_state(
+                record,
+                replace(
+                    record.state,
+                    last_accepted_clock_utc=now,
+                    last_resolved_controller_attempt=None,
+                ),
+                timestamp=now,
+                actor=ActorCategory.CONTROLLER,
+                event_type=AuditEventType.SAFE_POINT_RECORDED,
+                reason=ReasonCode.CONTROLLER_SAFE_POINT,
+            )
+
+        return self.store.mutate_optional(run_id, expected_revision, update)
 
     def request_approval(
         self,
@@ -908,6 +1124,48 @@ class RunService:
     ) -> RunRecord:
         state = record.state
         limits = record.specification.budget_limits
+        attempt = state.controller_attempt
+        commit = request.controller_commit_evidence
+        if attempt is None:
+            if request.controller_attempt_id is not None or commit is not None:
+                raise RunServiceError("run has no pending controller attempt")
+        else:
+            if request.controller_attempt_id != attempt.attempt_id:
+                raise RunServiceError("controller safe point attempt identity mismatch")
+            if request.budget_deltas.iterations != 0:
+                raise RunServiceError("controller iteration attempt was already charged")
+            if commit is not None:
+                if attempt.resulting_tree_fingerprint is None:
+                    raise RunServiceError("controller attempt has no staged workspace evidence")
+                expected_commit = (
+                    attempt.attempt_id,
+                    attempt.sequence,
+                    attempt.workspace_id,
+                    attempt.checkpoint_intent_fingerprint,
+                    attempt.resulting_tree_fingerprint,
+                    state.revision + 1,
+                )
+                supplied_commit = (
+                    commit.attempt_id,
+                    commit.iteration_sequence,
+                    commit.workspace_id,
+                    commit.checkpoint_intent_fingerprint,
+                    commit.resulting_tree_fingerprint,
+                    commit.committed_run_revision,
+                )
+                if supplied_commit != expected_commit:
+                    raise RunServiceError("controller commit evidence does not match staged attempt")
+                if request.budget_deltas.written_bytes != attempt.measured_written_bytes:
+                    raise RunServiceError("controller written-byte evidence mismatch")
+                if request.changed_resource_fingerprints != attempt.changed_resource_fingerprints:
+                    raise RunServiceError("controller changed-resource evidence mismatch")
+            elif (
+                request.changed_resource_fingerprints
+                or request.budget_deltas.model_calls
+                or request.budget_deltas.execution_actions
+                or request.budget_deltas.written_bytes
+            ):
+                raise RunServiceError("aborted controller attempt cannot charge result budgets")
         usage = self._accrue_runtime(record, now_dt)
         usage = self._apply_budget_deltas(usage, request.budget_deltas, limits)
 
@@ -1096,7 +1354,22 @@ class RunService:
             changed_resource_fingerprints=tuple(fingerprints),
             lease=lease,
             next_progress_iteration=next_iteration,
+            controller_attempt=None if attempt is not None else state.controller_attempt,
+            last_resolved_controller_attempt=(
+                None
+                if commit is not None
+                else attempt
+                if attempt is not None
+                else state.last_resolved_controller_attempt
+            ),
+            controller_commits=(
+                (*state.controller_commits, commit)
+                if commit is not None
+                else state.controller_commits
+            ),
         )
+        if len(replacement.controller_commits) > MAX_CONTROLLER_COMMITS:
+            raise RunServiceError("controller commit evidence reached its fixed limit")
         return self._replace_with_audit_state(
             record,
             replacement,
@@ -1175,6 +1448,14 @@ class RunService:
     ) -> RunRecord:
         old = record.state
         if replacement.lifecycle in TERMINAL_LIFECYCLES:
+            replacement = replace(
+                replacement,
+                last_resolved_controller_attempt=(
+                    replacement.controller_attempt
+                    or replacement.last_resolved_controller_attempt
+                ),
+                controller_attempt=None,
+            )
             active_approval_count = sum(
                 item.status in {ApprovalStatus.PENDING, ApprovalStatus.APPROVED}
                 for item in replacement.recent_approvals

@@ -4,6 +4,7 @@ from aegis.workspaces.models import (
     CheckpointDescriptor,
     CheckpointKind,
     CheckpointLifecycle,
+    ControllerCheckpointRetirementReason,
     CatalogArchiveStatus,
     DiscardPhase,
     DiscardTransaction,
@@ -11,6 +12,8 @@ from aegis.workspaces.models import (
     ProjectionLimits,
     RestorePhase,
     RestoreStatus,
+    RetiredControllerCheckpointArchive,
+    RetiredControllerCheckpointSummary,
     SourceIdentity,
     VerificationResult,
     WorkspaceEventKind,
@@ -19,6 +22,7 @@ from aegis.workspaces.models import (
     WorkspaceReceipt,
     WorkspaceRecord,
     WorkspaceStatus,
+    WorkspaceTreeCapture,
 )
 from aegis.workspaces.service import WorkspaceService, WorkspaceServiceError
 from aegis.workspaces.store import WorkspaceStore
@@ -27,6 +31,7 @@ __all__ = [
     "CheckpointDescriptor",
     "CheckpointKind",
     "CheckpointLifecycle",
+    "ControllerCheckpointRetirementReason",
     "CatalogArchiveStatus",
     "DiscardPhase",
     "DiscardTransaction",
@@ -34,6 +39,8 @@ __all__ = [
     "ProjectionLimits",
     "RestorePhase",
     "RestoreStatus",
+    "RetiredControllerCheckpointArchive",
+    "RetiredControllerCheckpointSummary",
     "SourceIdentity",
     "VerificationResult",
     "WorkspaceEventKind",
@@ -44,5 +51,6 @@ __all__ = [
     "WorkspaceService",
     "WorkspaceServiceError",
     "WorkspaceStatus",
+    "WorkspaceTreeCapture",
     "WorkspaceStore",
 ]
