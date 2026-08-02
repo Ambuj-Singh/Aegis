@@ -48,6 +48,7 @@ class PatchChange:
     reason: str
     patch: str
     expected_state: ExpectedFileState | None = None
+    hunk_counts_canonicalized: bool = False
 
 
 @dataclass(frozen=True, slots=True)

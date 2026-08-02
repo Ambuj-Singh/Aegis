@@ -12,7 +12,12 @@ from aegis.agents.planner import ExecutionPlan
 from aegis.config import CODING_MODEL
 from aegis.core.json_response import parse_json_object
 from aegis.core.llm import llm
-from aegis.execution.patch import PatchError, parse_unified_patch
+from aegis.execution.patch import (
+    HunkCountMismatchError,
+    PatchError,
+    canonicalize_unified_diff_hunk_counts,
+    parse_unified_patch,
+)
 from aegis.project.retrieval import SourceRetrievalError, SourceRetriever
 from aegis.providers.base import ChatMessage
 
@@ -34,6 +39,11 @@ REPAIR_ERROR_END = "</AEGIS_PATCH_ERROR_UNTRUSTED_DATA>"
 
 class _StructuralPatchValidationError(RuntimeError):
     """Raised only when the shared unified-diff parser rejects a patch."""
+
+    def __init__(self, message: str, patch_error: PatchError) -> None:
+        super().__init__(message)
+        self.patch_error = patch_error
+
 
 CODER_SYSTEM_PROMPT = """
 You are the read-only Coder Agent for Aegis.
@@ -94,7 +104,7 @@ class CoderAgent:
             {"role": "system", "content": CODER_SYSTEM_PROMPT},
             {"role": "user", "content": user_content},
         ]
-        payload = self._request_payload(messages, active_limits)
+        payload, _ = self._request_payload(messages, active_limits)
         try:
             return self._build_proposal(payload, retriever, active_limits)
         except _StructuralPatchValidationError as original_error:
@@ -110,15 +120,48 @@ class CoderAgent:
                 },
             ]
             try:
-                repaired_payload = self._request_payload(
+                repaired_payload, repaired_response_bytes = self._request_payload(
                     repair_messages,
                     active_limits,
                 )
+            except RuntimeError as repair_error:
+                raise RuntimeError(
+                    "Coder patch repair failed. Original structural patch error: "
+                    f"{original_error} Repaired-response validation error: "
+                    f"{repair_error}"
+                ) from repair_error
+            try:
                 return self._build_proposal(
                     repaired_payload,
                     retriever,
                     active_limits,
                 )
+            except _StructuralPatchValidationError as repair_error:
+                if isinstance(
+                    repair_error.patch_error,
+                    HunkCountMismatchError,
+                ):
+                    try:
+                        return self._build_proposal(
+                            repaired_payload,
+                            retriever,
+                            active_limits,
+                            allow_count_canonicalization=True,
+                            response_bytes=repaired_response_bytes,
+                        )
+                    except RuntimeError as canonicalization_error:
+                        raise RuntimeError(
+                            "Coder deterministic patch correction failed. "
+                            "Original structural patch error: "
+                            f"{original_error} Repaired-response validation error: "
+                            f"{repair_error} Canonicalization or final-revalidation "
+                            f"error: {canonicalization_error}"
+                        ) from canonicalization_error
+                raise RuntimeError(
+                    "Coder patch repair failed. Original structural patch error: "
+                    f"{original_error} Repaired-response validation error: "
+                    f"{repair_error}"
+                ) from repair_error
             except RuntimeError as repair_error:
                 raise RuntimeError(
                     "Coder patch repair failed. Original structural patch error: "
@@ -130,7 +173,7 @@ class CoderAgent:
     def _request_payload(
         messages: list[ChatMessage],
         limits: CoderLimits,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], int]:
         chunks: Iterable[str] = llm.chat_stream(
             messages=messages,
             model=CODING_MODEL,
@@ -144,7 +187,7 @@ class CoderAgent:
             )
         if not raw_response.strip():
             raise RuntimeError("Coder model returned an empty response.")
-        return parse_json_object(raw_response, "Coder")
+        return parse_json_object(raw_response, "Coder"), response_bytes
 
     @classmethod
     def _build_user_content(
@@ -233,6 +276,9 @@ class CoderAgent:
         payload: dict[str, Any],
         retriever: SourceRetriever,
         limits: CoderLimits,
+        *,
+        allow_count_canonicalization: bool = False,
+        response_bytes: int | None = None,
     ) -> PatchProposal:
         summary = cls._required_string(payload.get("summary"), "summary")
         raw_changes = payload.get("changes")
@@ -244,7 +290,16 @@ class CoderAgent:
                 f"{len(raw_changes)} > {limits.max_changes}."
             )
 
-        changes: list[PatchChange] = []
+        commands = cls._string_list(
+            payload.get("validation_commands", []),
+            "validation_commands",
+            limits.max_validation_commands,
+        )
+        risks = cls._string_list(
+            payload.get("risks", []), "risks", limits.max_risks
+        )
+
+        validated_inputs: list[tuple[str, Path, str, str, str]] = []
         seen_paths: set[str] = set()
         for index, raw_change in enumerate(raw_changes, start=1):
             if not isinstance(raw_change, dict):
@@ -290,12 +345,98 @@ class CoderAgent:
                     f"Coder change {index} patch exceeds the encoded patch limit: "
                     f"{patch_bytes} > {limits.max_patch_bytes} bytes."
                 )
+            validated_inputs.append(
+                (
+                    normalized_path,
+                    resolved_path,
+                    operation,
+                    reason,
+                    patch,
+                )
+            )
+
+        parsed_inputs: list[tuple[str, Path, str, str, str, bool]] = []
+        response_size_delta = 0
+        for index, (
+            normalized_path,
+            resolved_path,
+            operation,
+            reason,
+            patch,
+        ) in enumerate(validated_inputs, start=1):
+            counts_canonicalized = False
             try:
                 parse_unified_patch(patch, normalized_path, operation)
+            except HunkCountMismatchError as exc:
+                if not allow_count_canonicalization:
+                    raise _StructuralPatchValidationError(
+                        f"Coder change {index} has an invalid patch: {exc}",
+                        exc,
+                    ) from exc
+                try:
+                    canonical_patch = canonicalize_unified_diff_hunk_counts(
+                        patch,
+                        normalized_path,
+                        operation,
+                    )
+                except PatchError as canonicalization_error:
+                    raise _StructuralPatchValidationError(
+                        f"Coder change {index} count canonicalization failed: "
+                        f"{canonicalization_error}",
+                        canonicalization_error,
+                    ) from canonicalization_error
+                canonical_patch_bytes = len(canonical_patch.encode("utf-8"))
+                if canonical_patch_bytes > limits.max_patch_bytes:
+                    raise RuntimeError(
+                        f"Coder change {index} canonicalized patch exceeds the "
+                        "encoded patch limit: "
+                        f"{canonical_patch_bytes} > "
+                        f"{limits.max_patch_bytes} bytes."
+                    )
+                response_size_delta += canonical_patch_bytes - len(
+                    patch.encode("utf-8")
+                )
+                patch = canonical_patch
+                counts_canonicalized = True
             except PatchError as exc:
                 raise _StructuralPatchValidationError(
-                    f"Coder change {index} has an invalid patch: {exc}"
+                    f"Coder change {index} has an invalid patch: {exc}",
+                    exc,
                 ) from exc
+            parsed_inputs.append(
+                (
+                    normalized_path,
+                    resolved_path,
+                    operation,
+                    reason,
+                    patch,
+                    counts_canonicalized,
+                )
+            )
+
+        if allow_count_canonicalization:
+            if response_bytes is None:
+                raise RuntimeError(
+                    "Coder count canonicalization requires response size metadata."
+                )
+            canonicalized_response_bytes = response_bytes + response_size_delta
+            if canonicalized_response_bytes > limits.max_response_bytes:
+                raise RuntimeError(
+                    "Coder canonicalized response exceeds the encoded response "
+                    "limit: "
+                    f"{canonicalized_response_bytes} > "
+                    f"{limits.max_response_bytes} bytes."
+                )
+
+        changes: list[PatchChange] = []
+        for index, (
+            normalized_path,
+            resolved_path,
+            operation,
+            reason,
+            patch,
+            counts_canonicalized,
+        ) in enumerate(parsed_inputs, start=1):
             expected_state = cls._capture_expected_state(
                 resolved_path,
                 operation,
@@ -308,17 +449,9 @@ class CoderAgent:
                     reason,
                     patch,
                     expected_state,
+                    hunk_counts_canonicalized=counts_canonicalized,
                 )
             )
-
-        commands = cls._string_list(
-            payload.get("validation_commands", []),
-            "validation_commands",
-            limits.max_validation_commands,
-        )
-        risks = cls._string_list(
-            payload.get("risks", []), "risks", limits.max_risks
-        )
         return PatchProposal(
             summary,
             tuple(changes),

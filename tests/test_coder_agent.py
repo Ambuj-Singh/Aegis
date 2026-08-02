@@ -134,34 +134,48 @@ def test_malformed_calculator_hunk_counts_are_repaired_before_snapshot(
         "+def subtract(left: int, right: int) -> int:\n"
         "+    return left - right"
     )
-    repaired = valid_proposal("calculator.py")
-    repaired["changes"][0]["patch"] = (
-        "--- a/calculator.py\n"
-        "+++ b/calculator.py\n"
-        "@@ -1,3 +1,4 @@\n"
-        " def add(left: int, right: int) -> int:\n"
-        "     return left + right\n"
-        "- \n"
-        "+def subtract(left: int, right: int) -> int:\n"
-        "+    return left - right"
-    )
+    git_head = tmp_path / ".git" / "HEAD"
+    git_head.parent.mkdir()
+    git_head.write_bytes(b"ref: refs/heads/main\n")
+    chat_database = tmp_path / "aegis.db"
+    chat_database.write_bytes(b"chat-database")
+    index_database = tmp_path / "data" / "project_index.db"
+    index_database.parent.mkdir()
+    index_database.write_bytes(b"index-database")
     calls: list[list[dict[str, str]]] = []
+
+    def forbidden_popen(*args, **kwargs):
+        raise AssertionError("Count canonicalization attempted command execution.")
+
+    monkeypatch.setattr("subprocess.Popen", forbidden_popen)
 
     proposal = run_agent(
         monkeypatch,
         tmp_path,
         payload,
-        responses=[json.dumps(payload), json.dumps(repaired)],
+        responses=[json.dumps(payload), json.dumps(payload)],
         call_log=calls,
     )
 
     assert len(calls) == 2
-    assert proposal.changes[0].patch == repaired["changes"][0]["patch"]
+    assert proposal.changes[0].patch == payload["changes"][0]["patch"].replace(
+        "@@ -1,3 +1,6 @@",
+        "@@ -1,3 +1,4 @@",
+    )
+    assert proposal.changes[0].hunk_counts_canonicalized is True
+    assert all(
+        "hunk_counts_canonicalized" not in message["content"]
+        for messages in calls
+        for message in messages
+    )
     assert calculator.read_text() == (
         "def add(left: int, right: int) -> int:\n"
         "    return left + right\n"
         " \n"
     )
+    assert git_head.read_bytes() == b"ref: refs/heads/main\n"
+    assert chat_database.read_bytes() == b"chat-database"
+    assert index_database.read_bytes() == b"index-database"
 
 
 def test_structural_patch_failure_gets_one_complete_repair(
@@ -190,7 +204,15 @@ def test_structural_patch_failure_gets_one_complete_repair(
     def forbidden_popen(*args, **kwargs):
         raise AssertionError("Coder repair attempted to execute a command.")
 
+    def forbidden_canonicalizer(*args, **kwargs):
+        raise AssertionError("Original response was canonicalized.")
+
     monkeypatch.setattr("subprocess.Popen", forbidden_popen)
+    monkeypatch.setattr(
+        coder_module,
+        "canonicalize_unified_diff_hunk_counts",
+        forbidden_canonicalizer,
+    )
     proposal = run_agent(
         monkeypatch,
         tmp_path,
@@ -206,6 +228,7 @@ def test_structural_patch_failure_gets_one_complete_repair(
     assert proposal.summary == "Replacement proposal only."
     assert proposal.validation_commands == (f"touch {marker}",)
     assert proposal.risks == ("Replacement risk.",)
+    assert proposal.changes[0].hunk_counts_canonicalized is False
     repair_content = calls[1][1]["content"]
     assert repair_content.startswith(calls[0][1]["content"] + "\n\n")
     assert REPAIR_PROPOSAL_START in repair_content
@@ -248,6 +271,15 @@ def test_invalid_repair_reports_both_errors_and_never_calls_model_again(
     repaired["changes"][0]["patch"] = "not a patch"
     calls: list[list[dict[str, str]]] = []
 
+    def forbidden_canonicalizer(*args, **kwargs):
+        raise AssertionError("Non-count PatchError reached canonicalization.")
+
+    monkeypatch.setattr(
+        coder_module,
+        "canonicalize_unified_diff_hunk_counts",
+        forbidden_canonicalizer,
+    )
+
     with pytest.raises(RuntimeError) as caught:
         run_agent(
             monkeypatch,
@@ -281,6 +313,15 @@ def test_unsafe_and_excluded_targets_do_not_trigger_repair(
     )
     calls: list[list[dict[str, str]]] = []
 
+    def forbidden_canonicalizer(*args, **kwargs):
+        raise AssertionError("Unsafe target reached canonicalization.")
+
+    monkeypatch.setattr(
+        coder_module,
+        "canonicalize_unified_diff_hunk_counts",
+        forbidden_canonicalizer,
+    )
+
     with pytest.raises(RuntimeError, match="invalid target"):
         run_agent(
             monkeypatch,
@@ -304,6 +345,15 @@ def test_symlink_target_does_not_trigger_repair(
         "--- /dev/null\n+++ b/linked/new.py\n@@ -0,0 +1 @@\n+new"
     )
     calls: list[list[dict[str, str]]] = []
+
+    def forbidden_canonicalizer(*args, **kwargs):
+        raise AssertionError("Symlink target reached canonicalization.")
+
+    monkeypatch.setattr(
+        coder_module,
+        "canonicalize_unified_diff_hunk_counts",
+        forbidden_canonicalizer,
+    )
 
     with pytest.raises(RuntimeError, match="Symlink traversal"):
         run_agent(
@@ -393,6 +443,139 @@ def test_repaired_response_uses_the_same_response_and_patch_byte_limits(
             limits=CoderLimits(max_patch_bytes=first_patch_size),
         )
     assert len(patch_calls) == 2
+
+
+def test_canonicalized_payload_rechecks_response_and_patch_byte_limits(
+    monkeypatch, tmp_path: Path
+) -> None:
+    payload = valid_proposal("new.py")
+    payload["changes"][0]["operation"] = "create"
+    payload["changes"][0]["patch"] = (
+        "--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+one\n+two"
+    )
+    raw = json.dumps(payload)
+    response_calls: list[list[dict[str, str]]] = []
+
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            "Canonicalization or final-revalidation error: "
+            "Coder canonicalized response exceeds the encoded response limit"
+        ),
+    ):
+        run_agent(
+            monkeypatch,
+            tmp_path,
+            payload,
+            responses=[raw, raw],
+            call_log=response_calls,
+            limits=CoderLimits(max_response_bytes=len(raw.encode("utf-8"))),
+        )
+    assert len(response_calls) == 2
+    assert not (tmp_path / "new.py").exists()
+
+    patch_calls: list[list[dict[str, str]]] = []
+    raw_patch_size = len(payload["changes"][0]["patch"].encode("utf-8"))
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            "Canonicalization or final-revalidation error: Coder change 1 "
+            "canonicalized patch exceeds the encoded patch limit"
+        ),
+    ):
+        run_agent(
+            monkeypatch,
+            tmp_path,
+            payload,
+            responses=[raw, raw],
+            call_log=patch_calls,
+            limits=CoderLimits(max_patch_bytes=raw_patch_size),
+        )
+    assert len(patch_calls) == 2
+    assert not (tmp_path / "new.py").exists()
+
+
+def test_multiple_changes_are_canonicalized_atomically_with_fresh_snapshots(
+    monkeypatch, tmp_path: Path
+) -> None:
+    (tmp_path / "one.py").write_text("old")
+    (tmp_path / "two.py").write_text("old")
+    first = valid_proposal("one.py")["changes"][0]
+    second = valid_proposal("two.py")["changes"][0]
+    second["patch"] = "--- a/two.py\n+++ b/two.py\n@@ -1,9 +1,9 @@\n-old\n+new"
+    payload = valid_proposal()
+    payload["changes"] = [first, second]
+    raw = json.dumps(payload)
+    model_calls: list[list[dict[str, str]]] = []
+    snapshot_calls: list[str] = []
+    original_capture = CoderAgent._capture_expected_state
+
+    def capture_once_per_final_change(resolved_path, operation, index):
+        snapshot_calls.append(resolved_path.name)
+        return original_capture(resolved_path, operation, index)
+
+    monkeypatch.setattr(
+        CoderAgent,
+        "_capture_expected_state",
+        staticmethod(capture_once_per_final_change),
+    )
+    proposal = run_agent(
+        monkeypatch,
+        tmp_path,
+        payload,
+        responses=[raw, raw],
+        call_log=model_calls,
+    )
+
+    assert len(model_calls) == 2
+    assert snapshot_calls == ["one.py", "two.py"]
+    assert proposal.changes[0].patch == first["patch"]
+    assert proposal.changes[0].hunk_counts_canonicalized is False
+    assert proposal.changes[1].patch == second["patch"].replace(
+        "@@ -1,9 +1,9 @@",
+        "@@ -1,1 +1,1 @@",
+    )
+    assert proposal.changes[1].hunk_counts_canonicalized is True
+    assert (tmp_path / "one.py").read_text() == "old"
+    assert (tmp_path / "two.py").read_text() == "old"
+
+
+def test_later_non_count_defect_rejects_entire_canonicalized_proposal(
+    monkeypatch, tmp_path: Path
+) -> None:
+    (tmp_path / "one.py").write_text("old")
+    (tmp_path / "two.py").write_text("old")
+    count_mismatch = valid_proposal("one.py")["changes"][0]
+    count_mismatch["patch"] = (
+        "--- a/one.py\n+++ b/one.py\n@@ -1,9 +1,9 @@\n-old\n+new"
+    )
+    wrong_header = valid_proposal("two.py")["changes"][0]
+    wrong_header["patch"] = (
+        "--- a/other.py\n+++ b/other.py\n@@ -1 +1 @@\n-old\n+new"
+    )
+    payload = valid_proposal()
+    payload["changes"] = [count_mismatch, wrong_header]
+    raw = json.dumps(payload)
+    calls: list[list[dict[str, str]]] = []
+
+    with pytest.raises(RuntimeError) as caught:
+        run_agent(
+            monkeypatch,
+            tmp_path,
+            payload,
+            responses=[raw, raw],
+            call_log=calls,
+        )
+
+    error = str(caught.value)
+    assert len(calls) == 2
+    assert "Original structural patch error:" in error
+    assert "Repaired-response validation error:" in error
+    assert "Canonicalization or final-revalidation error:" in error
+    assert "headers do not exactly match" in error
+    assert "--- a/one.py" not in error
+    assert (tmp_path / "one.py").read_text() == "old"
+    assert (tmp_path / "two.py").read_text() == "old"
 
 
 def test_schema_duplicate_empty_state_and_transport_failures_do_not_retry(
