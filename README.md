@@ -189,6 +189,11 @@ reported as a review failure; an already applied patch remains applied.
 - Read-only, redacted workspace/checkpoint list, status, and verify commands,
   plus confirmation-gated discard. Checkpoint addressing always includes the
   owning workspace ID.
+- Synchronous persistent-controller state coordination with explicitly bounded
+  invocation, exact workspace binding, pre-charged attempts, deterministic
+  checkpoint intents, and crash reconciliation across the separate run and
+  workspace stores. Its injected iteration interface is internal and
+  non-production; no model or execution integration is connected.
 
 ## Incomplete or deliberately disabled
 
@@ -203,6 +208,27 @@ reported as a review failure; an already applied patch remains applied.
   command, network request, or autonomous action. Workspace creation,
   checkpoint creation, leasing, restore, and recovery are internal APIs in this
   milestone; restore and recovery are deliberately absent from the CLI.
+- The controller has no CLI start/run command and is not an autonomous coding
+  agent. It never invokes a planner, coder, reviewer, validator, shell,
+  subprocess, Git, network, database, browser, credential provider, or package
+  installer. Test workers can mutate only through a capability constructed for
+  the validated disposable workspace tree.
+
+Controller invocations are synchronous and finite: at most 8 iterations, a
+16 KiB canonical iteration result, 64 semantic observations, 2 recovery
+attempts, and 8 reconciliation operations per invocation. One iteration is
+charged durably before worker mutation. Every accepted result receives an
+exact-intent immutable checkpoint before the committing run safe point. The
+workspace lease remains held from mutation through fingerprint capture,
+checkpoint finalization, receipt recording, and safe-point commitment. Run and
+workspace writes remain separate CAS operations and are not one transaction.
+Controller checkpoints progress through `preparing`,
+`finalized_uncommitted`, and `committed`. A checkpoint is committed only when
+exact typed run evidence names its checkpoint, intent, attempt, iteration, and
+tree fingerprint. Resolved uncommitted checkpoints are metadata-first retired,
+their payload is safely removed, and only then are their reservation and active
+checkpoint slot released. At most 16 safe retired summaries are retained;
+older summaries fold into a domain-separated count/digest archive.
 
 Run records are not secret storage. Do not put credentials, tokens, private
 keys, or other secrets in goals, scope locators, criterion descriptions, or

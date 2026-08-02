@@ -80,6 +80,17 @@ CLI workspace/checkpoint commands
   -> WorkspaceStore
      -> catalog/source/workspace POSIX locks
      -> bounded checksummed metadata records and owned payload directories
+
+Internal synchronous controller invocation
+  -> explicit run ID + workspace ID + expected source-identity digest
+  -> RunService lease and pre-charged durable ControllerAttempt
+  -> WorkspaceService mutation lease
+  -> injected test-only WorkspaceRootCapability iteration
+  -> Aegis-generated manifest, byte, and changed-resource evidence
+  -> exact-intent immutable checkpoint while still leased
+  -> separately recorded workspace receipt
+  -> one RunService safe point with typed ControllerCommitEvidence
+  -> workspace/run lease release and bounded invocation exit
 ```
 
 The `project scan` command uses only the scanner and does not construct or write
@@ -379,6 +390,100 @@ work, and failed workspace work emits no success receipt. Source paths remain
 private workspace metadata and are absent from default CLI output and run audit
 events.
 
+### Synchronous persistent controller foundation
+
+The controller is an explicitly invoked, in-process coordinator, not a daemon
+or autonomous coding agent. It accepts exactly one explicit workspace ID and
+verifies run ownership, source-identity binding, the finalized and verified
+origin checkpoint, transaction-free lifecycle, and the exact store-derived
+tree root. Callers cannot provide an execution path. The injected iteration
+worker exists for tests only and receives a contained workspace capability; its
+result cannot contain fingerprints, revisions, timestamps, lease IDs,
+checkpoint IDs, or filesystem roots.
+
+Each invocation is structurally bounded to 8 iterations, 16 KiB per canonical
+iteration result, 64 semantic observations, 2 recovery attempts, and 8
+reconciliation operations. All loops use those fixed counts. There are no
+threads, retries waiting on external state, background processes, model calls,
+commands, Git operations, network access, or database integration.
+
+The exact iteration protocol is:
+
+1. Validate the explicit run/workspace/source binding and durable baseline.
+2. Acquire or explicitly reconcile the run lease, then acquire the workspace
+   lease.
+3. Persist `ControllerAttempt` and charge exactly one iteration before calling
+   the worker.
+4. Execute once through the workspace-root capability.
+5. Independently project the leased tree, measure written bytes and derive
+   path-free changed-resource hashes, then stage those facts in run state.
+6. Create or locate the exact-intent immutable checkpoint while retaining the
+   workspace lease.
+7. Record its typed receipt as a separate best-effort run audit mutation.
+8. Commit one run safe point containing `ControllerCommitEvidence`, then
+   release the workspace lease. A finite invocation that remains runnable
+   explicitly releases the run lease into `paused` state.
+
+Checkpoint intent is
+`SHA256("AEGIS-CONTROLLER-CHECKPOINT-INTENT-V1\\0" || canonical fields)`
+over run ID, workspace ID, Aegis-generated attempt ID, charged iteration
+sequence, resulting tree fingerprint, and internal checkpoint kind. The
+checkpoint UUID is deterministically derived from that intent and the complete
+intent is stored in bounded safe metadata. Exact-intent lookup therefore finds
+the finalized checkpoint or attempts the same identity; equal tree content at
+different iterations does not alias.
+
+Controller checkpoint metadata distinguishes `preparing`,
+`finalized_uncommitted`, `committed`, and the transient
+`retired_uncommitted` cleanup phase. Origin checkpoints retain their existing
+`finalized` semantics. Finalization alone is not commitment: only exact
+`ControllerCommitEvidence` matching checkpoint ID, intent, attempt, iteration,
+and resulting tree permits the workspace classification to advance to
+`committed`.
+
+`RunState` retains at most one pending attempt and 32 typed commit-evidence
+records. Each commit names the workspace revision, checkpoint ID, complete
+intent fingerprint, resulting tree fingerprint, charged iteration sequence,
+and committed run revision. These fields—not human audit text—select the last
+committed recovery baseline. An origin checkpoint is selected only when no
+controller commit exists.
+
+A crash before commitment leaves the pre-charged attempt pending. After both
+leases expire, their recoveries are independent CAS writes. The controller
+restores only the checkpoint named by pending or committed run evidence,
+verifies the restored fingerprint, resolves the charged attempt without
+replaying it, and stops. A checkpoint finalized before a failed receipt or safe
+point remains an orphaned exact-intent checkpoint; it is never treated as
+committed merely because it is newest or has equal content. Completed
+workspace work is never rolled back because receipt recording failed, and the
+stores are never described as one transaction.
+
+After baseline restoration, the run safe point moves the charged attempt into
+one bounded `last_resolved_controller_attempt` field. This proves the attempt
+cannot later commit. Retirement first persists `retired_uncommitted` plus the
+exact byte reservation to release, then removes only the owned checkpoint
+payload, and finally performs one CAS update that removes the active descriptor,
+releases capacity/reservation, and appends bounded historical evidence. A crash
+before payload deletion repeats safe deletion; a crash after deletion repeats
+only the final CAS. Reservation is never released before payload cleanup.
+
+The recent retired-history window is exactly 16 summaries. Each contains only
+checkpoint, intent, attempt, iteration, fixed timestamps, tree fingerprint,
+and fixed retirement reason. Older summaries fold through
+`AEGIS-RETIRED-CONTROLLER-CHECKPOINT-ARCHIVE-V1\0` into a count and cumulative
+SHA-256. Retired payload-free checkpoints no longer count against the 32
+payload checkpoint slots. Read-only status and verification never retire or
+recover checkpoints.
+
+Existing safe-point precedence remains authoritative after an accepted
+iteration. Pending or approved-but-unconsumed approvals prevent controller
+work; the controller never consumes, resolves, expires, or cancels approvals.
+Stop and pause intents prevent the next mutation. Budget exhaustion prevents
+starting another attempt. Model/action counters are accepted only from the
+validated bounded result, while iteration attempts, runtime, written bytes,
+changed resources, identities, timestamps, revisions, and fingerprints are
+assigned or measured by Aegis.
+
 The Ollama endpoint and configured model names retain local defaults and may be
 overridden with `AEGIS_OLLAMA_URL`, `AEGIS_FAST_MODEL`,
 `AEGIS_CODING_MODEL`, and `AEGIS_VISION_MODEL`. Empty or whitespace-only values
@@ -398,8 +503,8 @@ reviewer-driven remediation, broader sandboxing, additional specialist agents,
 long-term memory agents, and executable skills are future work. Remaining empty
 package directories are placeholders, not working components.
 
-The run/workspace foundation does not include a worker, scheduler, daemon,
-retry loop, model invocation, command execution, networking, Git subprocess,
-source restoration, or autonomous patch application. Workspace creation,
-checkpoint creation, leases, restore, recovery, and controller methods remain
-internal until a separately reviewed controller exists.
+The controller foundation does not include a production worker, scheduler,
+daemon, open-ended retry loop, model invocation, command execution, networking,
+Git subprocess, source restoration, or autonomous patch application. Its
+iteration interface and controller methods remain internal pending separately
+authorized capability integration.

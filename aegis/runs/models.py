@@ -25,6 +25,7 @@ MAX_RECENT_PROGRESS = 32
 MAX_RECENT_AUDIT = 128
 MAX_RECENT_APPROVALS = 128
 MAX_PENDING_APPROVALS = 32
+MAX_CONTROLLER_COMMITS = 32
 MAX_RUNTIME_MILLISECONDS = 604_800_000
 MAX_COUNTED_BUDGET = 5000
 MAX_WRITTEN_BYTES = 1_073_741_824
@@ -160,6 +161,7 @@ class AuditEventType(StrEnum):
     WORKSPACE_RESTORE_REQUESTED = "workspace_restore_requested"
     WORKSPACE_RESTORE_COMPLETED = "workspace_restore_completed"
     WORKSPACE_DISCARDED = "workspace_discarded"
+    WORKSPACE_LEASE_RECOVERED = "workspace_lease_recovered"
 
 
 class ReasonCode(StrEnum):
@@ -195,6 +197,7 @@ class ReasonCode(StrEnum):
     WORKSPACE_RESTORE_REQUESTED = "workspace_restore_requested"
     WORKSPACE_RESTORE_COMPLETED = "workspace_restore_completed"
     WORKSPACE_DISCARDED = "workspace_discarded"
+    WORKSPACE_LEASE_RECOVERED = "workspace_lease_recovered"
 
 
 class ApprovalStatus(StrEnum):
@@ -678,6 +681,116 @@ class ArchiveChain:
 
 
 @dataclass(frozen=True)
+class ControllerAttempt:
+    attempt_id: str
+    invocation_id: str
+    sequence: int
+    workspace_id: str
+    source_identity_sha256: str
+    baseline_checkpoint_id: str
+    baseline_tree_fingerprint: str
+    started_at_utc: str
+    started_run_revision: int
+    resulting_tree_fingerprint: str | None = None
+    checkpoint_intent_fingerprint: str | None = None
+    measured_written_bytes: int | None = None
+    changed_resource_fingerprints: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for value, name in (
+            (self.attempt_id, "controller attempt ID"),
+            (self.invocation_id, "controller invocation ID"),
+            (self.workspace_id, "controller workspace ID"),
+            (self.baseline_checkpoint_id, "controller baseline checkpoint ID"),
+        ):
+            if not isinstance(value, str) or not value:
+                raise RunValidationError(f"{name} must be a non-empty string")
+        _bounded_int(self.sequence, "controller attempt sequence", 1, 1000)
+        _bounded_int(self.started_run_revision, "controller attempt revision", 1, 2**63 - 1)
+        validate_sha256(self.source_identity_sha256, "controller source identity")
+        validate_sha256(self.baseline_tree_fingerprint, "controller baseline tree")
+        staged = self.resulting_tree_fingerprint is not None
+        if staged != (self.checkpoint_intent_fingerprint is not None):
+            raise RunValidationError("controller staged fingerprints must be complete")
+        if staged != (self.measured_written_bytes is not None):
+            raise RunValidationError("controller staged byte evidence must be complete")
+        if staged:
+            validate_sha256(self.resulting_tree_fingerprint or "", "controller resulting tree")
+            validate_sha256(self.checkpoint_intent_fingerprint or "", "controller checkpoint intent")
+            _bounded_int(
+                self.measured_written_bytes,
+                "controller measured written bytes",
+                0,
+                MAX_WRITTEN_BYTES,
+            )
+        elif self.changed_resource_fingerprints:
+            raise RunValidationError("unstaged controller attempt cannot retain changed resources")
+        if len(self.changed_resource_fingerprints) > MAX_CHANGED_FINGERPRINTS:
+            raise RunValidationError("too many controller changed-resource fingerprints")
+        if len(set(self.changed_resource_fingerprints)) != len(
+            self.changed_resource_fingerprints
+        ):
+            raise RunValidationError("duplicate controller changed-resource fingerprint")
+        for fingerprint in self.changed_resource_fingerprints:
+            validate_sha256(fingerprint, "controller changed-resource fingerprint")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempt_id": self.attempt_id,
+            "baseline_checkpoint_id": self.baseline_checkpoint_id,
+            "baseline_tree_fingerprint": self.baseline_tree_fingerprint,
+            "changed_resource_fingerprints": list(self.changed_resource_fingerprints),
+            "checkpoint_intent_fingerprint": self.checkpoint_intent_fingerprint,
+            "invocation_id": self.invocation_id,
+            "measured_written_bytes": self.measured_written_bytes,
+            "resulting_tree_fingerprint": self.resulting_tree_fingerprint,
+            "sequence": self.sequence,
+            "source_identity_sha256": self.source_identity_sha256,
+            "started_at_utc": self.started_at_utc,
+            "started_run_revision": self.started_run_revision,
+            "workspace_id": self.workspace_id,
+        }
+
+
+@dataclass(frozen=True)
+class ControllerCommitEvidence:
+    attempt_id: str
+    iteration_sequence: int
+    workspace_id: str
+    workspace_revision: int
+    checkpoint_id: str
+    checkpoint_intent_fingerprint: str
+    resulting_tree_fingerprint: str
+    committed_run_revision: int
+
+    def __post_init__(self) -> None:
+        for value, name in (
+            (self.attempt_id, "controller commit attempt ID"),
+            (self.workspace_id, "controller commit workspace ID"),
+            (self.checkpoint_id, "controller commit checkpoint ID"),
+        ):
+            if not isinstance(value, str) or not value:
+                raise RunValidationError(f"{name} must be a non-empty string")
+        _bounded_int(self.iteration_sequence, "controller commit iteration", 1, 1000)
+        _bounded_int(self.workspace_revision, "controller workspace revision", 1, 2**63 - 1)
+        _bounded_int(self.committed_run_revision, "controller run revision", 1, 2**63 - 1)
+        validate_sha256(self.checkpoint_intent_fingerprint, "controller checkpoint intent")
+        validate_sha256(self.resulting_tree_fingerprint, "controller resulting tree")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempt_id": self.attempt_id,
+            "checkpoint_id": self.checkpoint_id,
+            "checkpoint_intent_fingerprint": self.checkpoint_intent_fingerprint,
+            "committed_run_revision": self.committed_run_revision,
+            "iteration_sequence": self.iteration_sequence,
+            "resulting_tree_fingerprint": self.resulting_tree_fingerprint,
+            "workspace_id": self.workspace_id,
+            "workspace_revision": self.workspace_revision,
+        }
+
+
+@dataclass(frozen=True)
 class RunCreateRequest:
     goal: str
     domain_id: str
@@ -740,6 +853,9 @@ class RunState:
     recent_audit: tuple[AuditEvent, ...]
     next_audit_sequence: int
     next_progress_iteration: int
+    controller_attempt: ControllerAttempt | None
+    last_resolved_controller_attempt: ControllerAttempt | None
+    controller_commits: tuple[ControllerCommitEvidence, ...]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -765,6 +881,15 @@ class RunState:
             "recent_audit": [item.to_dict() for item in self.recent_audit],
             "next_audit_sequence": self.next_audit_sequence,
             "next_progress_iteration": self.next_progress_iteration,
+            "controller_attempt": (
+                self.controller_attempt.to_dict() if self.controller_attempt else None
+            ),
+            "last_resolved_controller_attempt": (
+                self.last_resolved_controller_attempt.to_dict()
+                if self.last_resolved_controller_attempt
+                else None
+            ),
+            "controller_commits": [item.to_dict() for item in self.controller_commits],
         }
 
 
@@ -796,6 +921,8 @@ class SafePointRequest:
     next_action_requirements: NextActionRequirements | None = None
     lease_renewal_seconds: int | None = None
     goal_complete: bool = False
+    controller_attempt_id: str | None = None
+    controller_commit_evidence: ControllerCommitEvidence | None = None
 
     def __post_init__(self) -> None:
         _bounded_int(self.expected_revision, "expected revision", 1, 2**63 - 1)
@@ -806,6 +933,12 @@ class SafePointRequest:
             _bounded_int(self.lease_renewal_seconds, "lease renewal", 5, 300)
         if not isinstance(self.goal_complete, bool):
             raise RunValidationError("goal_complete must be boolean")
+        if self.controller_attempt_id is not None and not self.controller_attempt_id:
+            raise RunValidationError("controller attempt ID must be non-empty")
+        if self.controller_commit_evidence is not None and not isinstance(
+            self.controller_commit_evidence, ControllerCommitEvidence
+        ):
+            raise RunValidationError("controller commit evidence must be typed")
         for name in (
             "changed_resource_fingerprints",
             "criterion_evaluations",
@@ -875,6 +1008,8 @@ def _state_from_dict(data: dict[str, Any]) -> RunState:
         "recent_progress", "changed_resource_fingerprints", "lease", "audit_archive",
         "recent_audit", "next_audit_sequence", "next_progress_iteration",
         "approval_archive", "recent_approvals", "next_approval_sequence",
+        "controller_attempt", "controller_commits",
+        "last_resolved_controller_attempt",
     }
     _require_keys(data, expected, "run state")
     evaluations = tuple(_evaluation_from_dict(_mapping(item, "criterion evaluation")) for item in _list(data["criterion_evaluations"], "criterion evaluations"))
@@ -886,6 +1021,8 @@ def _state_from_dict(data: dict[str, Any]) -> RunState:
         for item in _list(data["recent_approvals"], "recent approvals")
     )
     lease_data = data["lease"]
+    controller_attempt_data = data["controller_attempt"]
+    resolved_attempt_data = data["last_resolved_controller_attempt"]
     return RunState(
         lifecycle=Lifecycle(data["lifecycle"]),
         block_reason=BlockReason(data["block_reason"]) if data["block_reason"] else None,
@@ -908,7 +1045,69 @@ def _state_from_dict(data: dict[str, Any]) -> RunState:
         audit_archive=_archive_from_dict(_mapping(data["audit_archive"], "audit archive")),
         recent_audit=recent_audit, next_audit_sequence=data["next_audit_sequence"],
         next_progress_iteration=data["next_progress_iteration"],
+        controller_attempt=(
+            _controller_attempt_from_dict(
+                _mapping(controller_attempt_data, "controller attempt")
+            )
+            if controller_attempt_data is not None
+            else None
+        ),
+        last_resolved_controller_attempt=(
+            _controller_attempt_from_dict(
+                _mapping(resolved_attempt_data, "resolved controller attempt")
+            )
+            if resolved_attempt_data is not None
+            else None
+        ),
+        controller_commits=tuple(
+            _controller_commit_from_dict(_mapping(item, "controller commit"))
+            for item in _list(data["controller_commits"], "controller commits")
+        ),
     )
+
+
+def _controller_attempt_from_dict(data: dict[str, Any]) -> ControllerAttempt:
+    _require_keys(
+        data,
+        {
+            "attempt_id", "invocation_id", "sequence", "workspace_id",
+            "source_identity_sha256", "baseline_checkpoint_id",
+            "baseline_tree_fingerprint", "started_at_utc", "started_run_revision",
+            "resulting_tree_fingerprint", "checkpoint_intent_fingerprint",
+            "measured_written_bytes", "changed_resource_fingerprints",
+        },
+        "controller attempt",
+    )
+    return ControllerAttempt(
+        attempt_id=data["attempt_id"],
+        invocation_id=data["invocation_id"],
+        sequence=data["sequence"],
+        workspace_id=data["workspace_id"],
+        source_identity_sha256=data["source_identity_sha256"],
+        baseline_checkpoint_id=data["baseline_checkpoint_id"],
+        baseline_tree_fingerprint=data["baseline_tree_fingerprint"],
+        started_at_utc=data["started_at_utc"],
+        started_run_revision=data["started_run_revision"],
+        resulting_tree_fingerprint=data["resulting_tree_fingerprint"],
+        checkpoint_intent_fingerprint=data["checkpoint_intent_fingerprint"],
+        measured_written_bytes=data["measured_written_bytes"],
+        changed_resource_fingerprints=tuple(
+            _list(data["changed_resource_fingerprints"], "controller changed resources")
+        ),
+    )
+
+
+def _controller_commit_from_dict(data: dict[str, Any]) -> ControllerCommitEvidence:
+    _require_keys(
+        data,
+        {
+            "attempt_id", "iteration_sequence", "workspace_id", "workspace_revision",
+            "checkpoint_id", "checkpoint_intent_fingerprint",
+            "resulting_tree_fingerprint", "committed_run_revision",
+        },
+        "controller commit",
+    )
+    return ControllerCommitEvidence(**data)
 
 
 def _evaluation_from_dict(data: dict[str, Any]) -> CriterionEvaluation:

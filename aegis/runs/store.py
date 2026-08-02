@@ -20,6 +20,7 @@ from aegis.runs.models import (
     AUDIT_ARCHIVE_INITIAL_HEX,
     MAX_ARCHIVED_ENTRIES,
     MAX_CHANGED_FINGERPRINTS,
+    MAX_CONTROLLER_COMMITS,
     MAX_COUNTERS,
     MAX_CRITERIA,
     MAX_GRANTS,
@@ -603,6 +604,57 @@ class RunStore:
             not in {BlockReason.APPROVAL_PENDING, BlockReason.APPROVAL_REJECTED}
         ):
             raise RunValidationError("pending approvals require approval-pending blocked state")
+
+        if len(state.controller_commits) > MAX_CONTROLLER_COMMITS:
+            raise RunValidationError("too many controller commit records")
+        commit_attempt_ids: set[str] = set()
+        previous_iteration = 0
+        for commit in state.controller_commits:
+            canonical_run_id(commit.attempt_id)
+            canonical_run_id(commit.workspace_id)
+            canonical_run_id(commit.checkpoint_id)
+            if commit.attempt_id in commit_attempt_ids:
+                raise RunValidationError("duplicate controller commit attempt ID")
+            commit_attempt_ids.add(commit.attempt_id)
+            if commit.iteration_sequence <= previous_iteration:
+                raise RunValidationError("controller commit iterations are not increasing")
+            previous_iteration = commit.iteration_sequence
+            if commit.iteration_sequence > usage.iterations:
+                raise RunValidationError("controller commit exceeds iteration usage")
+            if commit.committed_run_revision > state.revision:
+                raise RunValidationError("controller commit revision exceeds run revision")
+        attempt = state.controller_attempt
+        if attempt is not None:
+            canonical_run_id(attempt.attempt_id)
+            canonical_run_id(attempt.invocation_id)
+            canonical_run_id(attempt.workspace_id)
+            canonical_run_id(attempt.baseline_checkpoint_id)
+            _validate_timestamp(attempt.started_at_utc, "controller attempt timestamp")
+            if attempt.started_at_utc > state.last_accepted_clock_utc:
+                raise RunValidationError("controller attempt timestamp exceeds accepted clock")
+            if attempt.started_run_revision > state.revision:
+                raise RunValidationError("controller attempt revision exceeds run revision")
+            if attempt.sequence != usage.iterations:
+                raise RunValidationError("pending controller attempt is not the charged iteration")
+            if attempt.attempt_id in commit_attempt_ids:
+                raise RunValidationError("committed controller attempt remains pending")
+            if state.lifecycle is Lifecycle.RUNNING and state.lease is None:
+                raise RunValidationError("running controller attempt requires a lease")
+            if state.lifecycle in TERMINAL_LIFECYCLES:
+                raise RunValidationError("terminal run cannot retain a controller attempt")
+        resolved = state.last_resolved_controller_attempt
+        if resolved is not None:
+            canonical_run_id(resolved.attempt_id)
+            canonical_run_id(resolved.invocation_id)
+            canonical_run_id(resolved.workspace_id)
+            canonical_run_id(resolved.baseline_checkpoint_id)
+            _validate_timestamp(resolved.started_at_utc, "resolved controller attempt timestamp")
+            if resolved.sequence > usage.iterations:
+                raise RunValidationError("resolved controller attempt exceeds iteration usage")
+            if resolved.attempt_id in commit_attempt_ids:
+                raise RunValidationError("committed attempt retained as resolved uncommitted")
+            if attempt is not None and attempt.attempt_id == resolved.attempt_id:
+                raise RunValidationError("controller attempt is both pending and resolved")
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

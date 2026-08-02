@@ -44,6 +44,9 @@ from aegis.workspaces.models import (
     RestorePhase,
     RestoreStatus,
     RestoreTransaction,
+    RetiredControllerCheckpointArchive,
+    RetiredControllerCheckpointSummary,
+    ControllerCheckpointRetirementReason,
     SourceIdentity,
     WorkspaceAuditEvent,
     WorkspaceError,
@@ -301,6 +304,7 @@ class WorkspaceStore:
                             descriptor.lifecycle
                             in {
                                 CheckpointLifecycle.FINALIZED,
+                                CheckpointLifecycle.COMMITTED,
                                 CheckpointLifecycle.FAILED,
                                 CheckpointLifecycle.PAYLOAD_DISCARDED,
                             }
@@ -1064,6 +1068,8 @@ def workspace_record_from_dict(raw: Any) -> WorkspaceRecord:
         "source_identity",
         "source_path",
         "workspace_id",
+        "retired_controller_checkpoint_archive",
+        "recent_retired_controller_checkpoints",
     }:
         raise WorkspaceValidationError("workspace record fields are invalid")
     source = _mapping(raw["source_identity"], "source identity")
@@ -1144,6 +1150,29 @@ def workspace_record_from_dict(raw: Any) -> WorkspaceRecord:
             for item in _list(raw["audit"], "workspace audit")
         ),
         next_audit_sequence=raw["next_audit_sequence"],
+        retired_controller_checkpoint_archive=RetiredControllerCheckpointArchive(
+            **_mapping(
+                raw["retired_controller_checkpoint_archive"],
+                "retired controller checkpoint archive",
+            )
+        ),
+        recent_retired_controller_checkpoints=tuple(
+            RetiredControllerCheckpointSummary(
+                checkpoint_id=item["checkpoint_id"],
+                intent_fingerprint=item["intent_fingerprint"],
+                attempt_id=item["attempt_id"],
+                iteration_sequence=item["iteration_sequence"],
+                created_at_utc=item["created_at_utc"],
+                finalized_at_utc=item["finalized_at_utc"],
+                retired_at_utc=item["retired_at_utc"],
+                resulting_tree_fingerprint=item["resulting_tree_fingerprint"],
+                reason=ControllerCheckpointRetirementReason(item["reason"]),
+            )
+            for item in _list(
+                raw["recent_retired_controller_checkpoints"],
+                "recent retired controller checkpoints",
+            )
+        ),
     )
 
 
