@@ -183,6 +183,7 @@ def code(
             project_context=context_result.context,
             source_context=source_result.context,
             retriever=retriever,
+            retrieved_sources=source_result.files,
             plan=execution_plan,
             limits=CoderLimits(
                 max_changes=max_changes,

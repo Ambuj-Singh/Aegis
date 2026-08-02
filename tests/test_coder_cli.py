@@ -12,7 +12,7 @@ from aegis.cli import app
 from aegis.execution.models import ExecutionResult, RollbackOutcome
 from aegis.project.context import ProjectContextResult
 from aegis.project.context import ProjectContextError
-from aegis.project.retrieval import SourceRetrievalResult
+from aegis.project.retrieval import RetrievedSource, SourceRetrievalResult
 from aegis.validation import (
     CommandClassification,
     ValidationCommandResult,
@@ -39,7 +39,11 @@ class FakeRetriever:
 
     def retrieve(self, goal: str) -> SourceRetrievalResult:
         self.__class__.retrieve_calls += 1
-        return SourceRetrievalResult("<SOURCE>code</SOURCE>", (), ("bounded",))
+        return SourceRetrievalResult(
+            "<SOURCE>code</SOURCE>",
+            (RetrievedSource(Path("app.py"), "Python", "old", False, 1),),
+            ("bounded",),
+        )
 
 
 class FakePlanner:
@@ -61,6 +65,7 @@ class FakeCoder:
         self.__class__.received_plan = kwargs["plan"]
         assert kwargs["project_context"] == "<PROJECT>metadata</PROJECT>"
         assert kwargs["source_context"] == "<SOURCE>code</SOURCE>"
+        assert kwargs["retrieved_sources"][0].relative_path == Path("app.py")
         return PatchProposal(
             "Proposal",
             (PatchChange(

@@ -12,10 +12,11 @@ from aegis.agents.coder.agent import (
     REPAIR_PROPOSAL_END,
     REPAIR_PROPOSAL_START,
     CoderAgent,
+    _LegacyPatchCoderAgent,
 )
 from aegis.agents.coder.models import CoderLimits
 from aegis.agents.planner import ExecutionPlan, PlanStep
-from aegis.project.retrieval import SourceRetriever
+from aegis.project.retrieval import RetrievedSource, SourceRetriever
 
 
 def valid_proposal(path: str = "app.py") -> dict:
@@ -49,7 +50,7 @@ def run_agent(monkeypatch, root: Path, payload: dict, **kwargs):
     fake_stream.calls = 0
 
     monkeypatch.setattr(coder_module.llm, "chat_stream", fake_stream)
-    return CoderAgent().propose(
+    return _LegacyPatchCoderAgent().propose(
         "Change app",
         project_context=(
             "<AEGIS_PROJECT_CONTEXT_UNTRUSTED_DATA>\n{}\n"
@@ -70,6 +71,63 @@ def malformed_proposal(path: str = "app.py") -> dict:
         f"--- a/{path}\n+++ b/{path}\n@@ -1,2 +1 @@\n-old\n+new"
     )
     return payload
+
+
+def desired_content_proposal(
+    path: str = "app.py",
+    operation: str = "replace",
+    content: str | None = "new",
+) -> dict:
+    change = {
+        "path": path,
+        "operation": operation,
+        "reason": "Implement the requested behavior.",
+    }
+    if content is not None:
+        change["content"] = content
+    return {
+        "summary": "Update the application safely.",
+        "changes": [change],
+        "validation_commands": ["pytest"],
+        "risks": ["Review the proposed behavior."],
+    }
+
+
+def retrieved_source(
+    path: str,
+    content: str,
+    *,
+    truncated: bool = False,
+) -> RetrievedSource:
+    return RetrievedSource(Path(path), "Python", content, truncated, 1)
+
+
+def run_content_agent(
+    monkeypatch,
+    root: Path,
+    payload: dict,
+    *,
+    sources: tuple[RetrievedSource, ...] = (),
+    limits: CoderLimits | None = None,
+    calls: list[list[dict[str, str]]] | None = None,
+    raw: str | None = None,
+):
+    response = raw if raw is not None else json.dumps(payload, ensure_ascii=False)
+
+    def fake_stream(*, messages, model):
+        if calls is not None:
+            calls.append(messages)
+        yield response
+
+    monkeypatch.setattr(coder_module.llm, "chat_stream", fake_stream)
+    return CoderAgent().propose(
+        "Change app",
+        project_context="<PROJECT>{}</PROJECT>",
+        source_context="<SOURCE>{}</SOURCE>",
+        retriever=SourceRetriever(root),
+        retrieved_sources=sources,
+        limits=limits,
+    )
 
 
 def test_valid_proposal_and_fenced_json(monkeypatch, tmp_path: Path) -> None:
@@ -251,7 +309,7 @@ def test_structural_patch_failure_gets_one_complete_repair(
 
 
 def test_repair_proposal_and_error_delimiters_are_escaped_separately() -> None:
-    content = CoderAgent._build_repair_user_content(
+    content = _LegacyPatchCoderAgent._build_repair_user_content(
         "Original bounded request",
         {"summary": REPAIR_PROPOSAL_END},
         REPAIR_ERROR_END,
@@ -508,14 +566,14 @@ def test_multiple_changes_are_canonicalized_atomically_with_fresh_snapshots(
     raw = json.dumps(payload)
     model_calls: list[list[dict[str, str]]] = []
     snapshot_calls: list[str] = []
-    original_capture = CoderAgent._capture_expected_state
+    original_capture = _LegacyPatchCoderAgent._capture_expected_state
 
     def capture_once_per_final_change(resolved_path, operation, index):
         snapshot_calls.append(resolved_path.name)
         return original_capture(resolved_path, operation, index)
 
     monkeypatch.setattr(
-        CoderAgent,
+        _LegacyPatchCoderAgent,
         "_capture_expected_state",
         staticmethod(capture_once_per_final_change),
     )
@@ -637,7 +695,7 @@ def test_schema_duplicate_empty_state_and_transport_failures_do_not_retry(
         raise RuntimeError("Coder change 1 target changed during validation.")
 
     monkeypatch.setattr(
-        CoderAgent,
+        _LegacyPatchCoderAgent,
         "_capture_expected_state",
         staticmethod(stale_state),
     )
@@ -822,6 +880,332 @@ def test_duplicate_normalized_paths_are_rejected(
     payload["changes"] = [first, second]
     with pytest.raises(RuntimeError, match="duplicate target"):
         run_agent(monkeypatch, tmp_path, payload)
+
+
+@pytest.mark.parametrize("operation", ["create", "replace", "delete"])
+def test_desired_content_contract_generates_valid_internal_proposals(
+    monkeypatch,
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    path = "new.py" if operation == "create" else "app.py"
+    sources: tuple[RetrievedSource, ...] = ()
+    content = "new\n" if operation != "delete" else None
+    if operation != "create":
+        (tmp_path / path).write_bytes(b"old\n")
+    if operation == "replace":
+        sources = (retrieved_source(path, "old\n"),)
+
+    proposal = run_content_agent(
+        monkeypatch,
+        tmp_path,
+        desired_content_proposal(path, operation, content),
+        sources=sources,
+    )
+
+    internal_operation = "modify" if operation == "replace" else operation
+    assert proposal.changes[0].operation == internal_operation
+    assert proposal.changes[0].expected_state is not None
+    assert "content" not in proposal.changes[0].__dataclass_fields__
+    assert proposal.changes[0].patch.startswith("--- ")
+    assert proposal.validation_version == 1
+    if operation == "create":
+        assert not (tmp_path / path).exists()
+    else:
+        assert (tmp_path / path).read_bytes() == b"old\n"
+
+
+def test_default_prompt_forbids_model_patch_metadata(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.py").write_bytes(b"old\n")
+    payload = desired_content_proposal(content="new\n")
+    calls: list[list[dict[str, str]]] = []
+    proposal = run_content_agent(
+        monkeypatch,
+        tmp_path,
+        payload,
+        sources=(retrieved_source("app.py", "old\n"),),
+        calls=calls,
+    )
+
+    assert len(calls) == 1
+    assert "Never return patches, diffs, file headers" in calls[0][0]["content"]
+    assert "patch" not in payload["changes"][0]
+    assert proposal.changes[0].patch.startswith("--- a/app.py\n+++ b/app.py\n")
+
+
+@pytest.mark.parametrize(
+    ("extra_field", "value"),
+    [
+        ("patch", "--- a/app.py"),
+        ("diff", "untrusted"),
+        ("header", "untrusted"),
+        ("hunk", "untrusted"),
+        ("coordinates", [1, 1]),
+        ("count", 1),
+    ],
+)
+def test_model_supplied_patch_metadata_is_rejected(
+    monkeypatch,
+    tmp_path: Path,
+    extra_field: str,
+    value,
+) -> None:
+    (tmp_path / "app.py").write_bytes(b"old\n")
+    payload = desired_content_proposal(content="new\n")
+    payload["changes"][0][extra_field] = value
+    with pytest.raises(RuntimeError, match=f"unknown fields: {extra_field}"):
+        run_content_agent(
+            monkeypatch,
+            tmp_path,
+            payload,
+            sources=(retrieved_source("app.py", "old\n"),),
+        )
+
+
+def test_content_presence_rules_and_unknown_top_level_fields(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    missing = desired_content_proposal("new.py", "create", None)
+    with pytest.raises(RuntimeError, match="missing required fields: content"):
+        run_content_agent(monkeypatch, tmp_path, missing)
+
+    (tmp_path / "old.py").write_bytes(b"old\n")
+    forbidden = desired_content_proposal("old.py", "delete", "replacement")
+    with pytest.raises(RuntimeError, match="unknown fields: content"):
+        run_content_agent(monkeypatch, tmp_path, forbidden)
+
+    unknown = desired_content_proposal("new.py", "create", "new\n")
+    unknown["override_policy"] = True
+    with pytest.raises(RuntimeError, match="unknown fields: override_policy"):
+        run_content_agent(monkeypatch, tmp_path, unknown)
+
+
+@pytest.mark.parametrize("truncated", [True, False])
+def test_replace_requires_matching_complete_retrieved_source(
+    monkeypatch,
+    tmp_path: Path,
+    truncated: bool,
+) -> None:
+    (tmp_path / "app.py").write_bytes(b"current\n")
+    source_content = "current\n" if truncated else "stale\n"
+    message = "not retrieved completely" if truncated else "changed after source"
+    with pytest.raises(RuntimeError, match=message):
+        run_content_agent(
+            monkeypatch,
+            tmp_path,
+            desired_content_proposal(content="desired\n"),
+            sources=(
+                retrieved_source(
+                    "app.py",
+                    source_content,
+                    truncated=truncated,
+                ),
+            ),
+        )
+
+
+def test_replace_rejects_source_missing_from_retrieval(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.py").write_bytes(b"old\n")
+    with pytest.raises(RuntimeError, match="not retrieved completely"):
+        run_content_agent(
+            monkeypatch,
+            tmp_path,
+            desired_content_proposal(content="new\n"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("path", "operation", "message"),
+    [
+        ("../outside.py", "create", "remain inside"),
+        (".env", "create", "excluded file"),
+        ("build/output.py", "create", "excluded directory"),
+    ],
+)
+def test_desired_contract_rejects_unsafe_or_excluded_targets(
+    monkeypatch,
+    tmp_path: Path,
+    path: str,
+    operation: str,
+    message: str,
+) -> None:
+    with pytest.raises(RuntimeError, match=message):
+        run_content_agent(
+            monkeypatch,
+            tmp_path,
+            desired_content_proposal(path, operation, "new\n"),
+        )
+
+
+def test_desired_contract_rejects_symlink_and_duplicate_targets(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path.parent / "outside-coder.py"
+    outside.write_bytes(b"outside\n")
+    (tmp_path / "link.py").symlink_to(outside)
+    with pytest.raises(RuntimeError, match="Symlink traversal"):
+        run_content_agent(
+            monkeypatch,
+            tmp_path,
+            desired_content_proposal("link.py", "replace", "new\n"),
+        )
+
+    duplicate = desired_content_proposal("one.py", "create", "one\n")
+    duplicate["changes"].append(dict(duplicate["changes"][0]))
+    with pytest.raises(RuntimeError, match="duplicate target"):
+        run_content_agent(monkeypatch, tmp_path, duplicate)
+
+
+def test_desired_content_and_generated_patch_limits_are_exact(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    content = "α\n"
+    payload = desired_content_proposal("new.py", "create", content)
+    content_size = len(content.encode("utf-8"))
+    proposal = run_content_agent(
+        monkeypatch,
+        tmp_path,
+        payload,
+        limits=CoderLimits(max_content_bytes=content_size),
+    )
+    patch_size = len(proposal.changes[0].patch.encode("utf-8"))
+
+    with pytest.raises(RuntimeError, match="encoded content limit"):
+        run_content_agent(
+            monkeypatch,
+            tmp_path,
+            payload,
+            limits=CoderLimits(max_content_bytes=content_size - 1),
+        )
+    with pytest.raises(RuntimeError, match="generated patch exceeds"):
+        run_content_agent(
+            monkeypatch,
+            tmp_path,
+            payload,
+            limits=CoderLimits(max_patch_bytes=patch_size - 1),
+        )
+
+
+def test_desired_contract_response_limit_uses_exact_utf8_bytes(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    payload = desired_content_proposal("new.py", "create", "α\n")
+    raw = json.dumps(payload, ensure_ascii=False)
+    exact_size = len(raw.encode("utf-8"))
+    run_content_agent(
+        monkeypatch,
+        tmp_path,
+        payload,
+        raw=raw,
+        limits=CoderLimits(max_response_bytes=exact_size),
+    )
+    with pytest.raises(RuntimeError, match="encoded response limit"):
+        run_content_agent(
+            monkeypatch,
+            tmp_path,
+            payload,
+            raw=raw,
+            limits=CoderLimits(max_response_bytes=exact_size - 1),
+        )
+
+
+def test_total_content_and_patch_limits_are_enforced_atomically(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    payload = desired_content_proposal("one.py", "create", "one\n")
+    payload["changes"].append(
+        {
+            "path": "two.py",
+            "operation": "create",
+            "reason": "Create the second file.",
+            "content": "two\n",
+        }
+    )
+    total_content = len("one\ntwo\n".encode())
+    with pytest.raises(RuntimeError, match="total encoded content limit"):
+        run_content_agent(
+            monkeypatch,
+            tmp_path,
+            payload,
+            limits=CoderLimits(max_total_content_bytes=total_content - 1),
+        )
+
+    accepted = run_content_agent(monkeypatch, tmp_path, payload)
+    total_patch = sum(len(change.patch.encode()) for change in accepted.changes)
+    with pytest.raises(RuntimeError, match="total encoded patch limit"):
+        run_content_agent(
+            monkeypatch,
+            tmp_path,
+            payload,
+            limits=CoderLimits(max_total_patch_bytes=total_patch - 1),
+        )
+    assert not (tmp_path / "one.py").exists()
+    assert not (tmp_path / "two.py").exists()
+
+
+def test_all_changes_validate_before_snapshots_and_no_mutation_occurs(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    app = tmp_path / "app.py"
+    app.write_bytes(b"old\n")
+    git_head = tmp_path / ".git" / "HEAD"
+    git_head.parent.mkdir()
+    git_head.write_bytes(b"ref: refs/heads/main\n")
+    chat_database = tmp_path / "aegis.db"
+    chat_database.write_bytes(b"chat")
+    project_database = tmp_path / "data" / "project_index.db"
+    project_database.parent.mkdir()
+    project_database.write_bytes(b"index")
+    marker = tmp_path / "command-ran"
+    payload = desired_content_proposal(content="new\n")
+    payload["validation_commands"] = [f"touch {marker}"]
+    payload["changes"].append(
+        {
+            "path": "empty.py",
+            "operation": "create",
+            "reason": "Exercise atomic rejection.",
+            "content": "",
+        }
+    )
+    snapshot_calls: list[str] = []
+    original_capture = CoderAgent._capture_expected_state
+
+    def tracked_capture(resolved_path, operation, index):
+        snapshot_calls.append(resolved_path.name)
+        return original_capture(resolved_path, operation, index)
+
+    monkeypatch.setattr(
+        CoderAgent,
+        "_capture_expected_state",
+        staticmethod(tracked_capture),
+    )
+    with pytest.raises(RuntimeError, match="Empty-file creation"):
+        run_content_agent(
+            monkeypatch,
+            tmp_path,
+            payload,
+            sources=(retrieved_source("app.py", "old\n"),),
+        )
+
+    assert snapshot_calls == []
+    assert app.read_bytes() == b"old\n"
+    assert git_head.read_bytes() == b"ref: refs/heads/main\n"
+    assert chat_database.read_bytes() == b"chat"
+    assert project_database.read_bytes() == b"index"
+    assert not marker.exists()
+    assert not (tmp_path / "empty.py").exists()
 
 
 def test_create_allows_missing_safe_parents_but_rejects_symlink_parent(

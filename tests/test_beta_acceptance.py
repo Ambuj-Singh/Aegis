@@ -16,7 +16,10 @@ from aegis.project.indexer import ProjectIndexRepository
 
 pytestmark = pytest.mark.beta
 RUNNER = CliRunner()
-GOAL = "Add subtraction and a status module, update tests, then remove legacy."
+GOAL = (
+    "Add subtraction to calculator.py, create status.py, update "
+    "test_calculator.py, then remove legacy.py."
+)
 
 PLAN_RESPONSE = {
     "goal": GOAL,
@@ -72,54 +75,24 @@ def proposal_response(validation_command: str = "") -> dict:
                 "path": "status.py",
                 "operation": "create",
                 "reason": "Expose the requested status.",
-                "patch": (
-                    "--- /dev/null\n+++ b/status.py\n@@ -0,0 +1 @@\n"
-                    '+STATUS = "ready"'
-                ),
+                "content": STATUS_AFTER.decode("utf-8"),
             },
             {
                 "path": "calculator.py",
-                "operation": "modify",
+                "operation": "replace",
                 "reason": "Add subtraction.",
-                "patch": (
-                    "--- a/calculator.py\n+++ b/calculator.py\n"
-                    "@@ -1,2 +1,6 @@\n"
-                    " def add(left: int, right: int) -> int:\n"
-                    "     return left + right\n"
-                    "+\n+\n"
-                    "+def subtract(left: int, right: int) -> int:\n"
-                    "+    return left - right"
-                ),
+                "content": CALCULATOR_AFTER.decode("utf-8"),
             },
             {
                 "path": "test_calculator.py",
-                "operation": "modify",
+                "operation": "replace",
                 "reason": "Cover subtraction and status.",
-                "patch": (
-                    "--- a/test_calculator.py\n+++ b/test_calculator.py\n"
-                    "@@ -1,5 +1,14 @@\n"
-                    "-from calculator import add\n"
-                    "+from calculator import add, subtract\n"
-                    "+from status import STATUS\n"
-                    " \n \n"
-                    " def test_add() -> None:\n"
-                    "     assert add(2, 3) == 5\n"
-                    "+\n+\n"
-                    "+def test_subtract() -> None:\n"
-                    "+    assert subtract(5, 3) == 2\n"
-                    "+\n+\n"
-                    "+def test_status() -> None:\n"
-                    '+    assert STATUS == "ready"'
-                ),
+                "content": TEST_AFTER.decode("utf-8"),
             },
             {
                 "path": "legacy.py",
                 "operation": "delete",
                 "reason": "Remove the obsolete module.",
-                "patch": (
-                    "--- a/legacy.py\n+++ /dev/null\n@@ -1 +0,0 @@\n"
-                    "-LEGACY_MODE = True"
-                ),
             },
         ],
         "validation_commands": commands,
