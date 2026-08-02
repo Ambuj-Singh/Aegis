@@ -25,6 +25,9 @@ VALID_REVIEW_CATEGORIES = frozenset(
         "compatibility",
     }
 )
+VALID_VALIDATION_ASSESSMENTS = frozenset(
+    {"not_run", "passed", "failed", "timed_out", "rejected"}
+)
 
 DEFAULT_MAX_REVIEW_RESPONSE_BYTES = 100_000
 DEFAULT_MAX_REVIEW_EVIDENCE_BYTES = 400_000
@@ -37,6 +40,11 @@ DEFAULT_MAX_REVIEW_RECOMMENDATION_BYTES = 2_000
 DEFAULT_MAX_REVIEW_MISSING_TESTS = 20
 DEFAULT_MAX_REVIEW_RESIDUAL_RISKS = 20
 DEFAULT_MAX_REVIEW_LIST_ITEM_BYTES = 2_000
+DEFAULT_MAX_REVIEW_STATIC_DIAGNOSTICS = 100
+DEFAULT_MAX_REVIEW_STATIC_PATH_BYTES = 512
+DEFAULT_MAX_REVIEW_STATIC_CODE_BYTES = 64
+DEFAULT_MAX_REVIEW_STATIC_MESSAGE_BYTES = 500
+DEFAULT_MAX_REVIEW_STATIC_EVIDENCE_BYTES = 50_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +62,11 @@ class ReviewerLimits:
     max_missing_tests: int = DEFAULT_MAX_REVIEW_MISSING_TESTS
     max_residual_risks: int = DEFAULT_MAX_REVIEW_RESIDUAL_RISKS
     max_list_item_bytes: int = DEFAULT_MAX_REVIEW_LIST_ITEM_BYTES
+    max_static_diagnostics: int = DEFAULT_MAX_REVIEW_STATIC_DIAGNOSTICS
+    max_static_path_bytes: int = DEFAULT_MAX_REVIEW_STATIC_PATH_BYTES
+    max_static_code_bytes: int = DEFAULT_MAX_REVIEW_STATIC_CODE_BYTES
+    max_static_message_bytes: int = DEFAULT_MAX_REVIEW_STATIC_MESSAGE_BYTES
+    max_static_evidence_bytes: int = DEFAULT_MAX_REVIEW_STATIC_EVIDENCE_BYTES
 
     def __post_init__(self) -> None:
         for name in self.__dataclass_fields__:
@@ -78,3 +91,4 @@ class ReviewResult:
     findings: tuple[ReviewFinding, ...]
     missing_tests: tuple[str, ...] = ()
     residual_risks: tuple[str, ...] = ()
+    validation_assessment: str = "not_run"

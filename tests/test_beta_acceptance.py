@@ -100,9 +100,13 @@ def proposal_response(validation_command: str = "") -> dict:
     }
 
 
-def review_response(verdict: str = "approve") -> dict:
+def review_response(
+    verdict: str = "approve",
+    validation_assessment: str = "not_run",
+) -> dict:
     return {
         "verdict": verdict,
+        "validation_assessment": validation_assessment,
         "summary": "The applied demo change matches the requested scope.",
         "findings": [],
         "missing_tests": [],
@@ -335,6 +339,7 @@ def test_apply_validate_and_review_orders_complete_evidence(
     transport = install_transport(
         monkeypatch,
         proposal_response("pytest -q test_calculator.py"),
+        review=review_response(validation_assessment="passed"),
     )
     result = RUNNER.invoke(
         app,
@@ -356,6 +361,76 @@ def test_apply_validate_and_review_orders_complete_evidence(
         "Read-only review:"
     )
     assert_applied(demo_project)
+
+
+def test_missing_subtract_import_is_blocked_before_apply_validation_and_review(
+    monkeypatch, demo_project: Path
+) -> None:
+    code_module = importlib.import_module("aegis.cli.code")
+
+    class ForbiddenPolicy:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("Blocked proposal must not initialize validation")
+
+    monkeypatch.setattr(code_module, "ValidationPolicy", ForbiddenPolicy)
+    broken = proposal_response("pytest -q test_calculator.py")
+    broken_test = (
+        "from calculator import add\n"
+        "\n"
+        "\n"
+        "def test_add() -> None:\n"
+        "    assert add(2, 3) == 5\n"
+        "\n"
+        "\n"
+        "def test_subtract() -> None:\n"
+        "    assert subtract(5, 3) == 2\n"
+    )
+    broken["changes"][2]["content"] = broken_test
+    review = review_response("request_changes")
+    review["summary"] = "Validation was not run; subtract is unresolved."
+    review["findings"] = [
+        {
+            "severity": "high",
+            "category": "correctness",
+            "path": "test_calculator.py",
+            "title": "Missing subtract import",
+            "details": "The test directly references subtract without defining it.",
+            "recommendation": "Import subtract before applying the proposal.",
+        }
+    ]
+    transport = install_transport(monkeypatch, broken, review=review)
+    before = snapshot(demo_project)
+    database = config.PROJECT_INDEX_DATABASE_PATH
+    database_before = database.read_bytes() if database.exists() else None
+    result = RUNNER.invoke(
+        app,
+        [
+            "code",
+            GOAL,
+            "--project",
+            str(demo_project),
+            "--apply",
+            "--validate",
+            "--review",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 1
+    assert transport.calls == ["planner", "coder", "reviewer"]
+    assert snapshot(demo_project) == before
+    assert database.exists() is (database_before is not None)
+    if database_before is not None:
+        assert database.read_bytes() == database_before
+    assert "[BLOCKING] test_calculator.py:9:12" in result.output
+    assert "python_unresolved_name" in result.output
+    assert "Authoritative validation state: not_requested" in result.output
+    assert "Validation assessment: not_run" in result.output
+    assert "Apply this proposal?" not in result.output
+    assert "Proposal applied successfully" not in result.output
+    assert "Validation passed" not in result.output
+    assert '"reason":"blocked_before_validation"' in transport.review_evidence[0]
+    assert '"path":"test_calculator.py"' in transport.review_evidence[0]
+    assert_no_runtime_state(demo_project)
 
 
 def test_malformed_review_after_apply_does_not_roll_back(
