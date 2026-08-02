@@ -931,7 +931,11 @@ def test_default_prompt_forbids_model_patch_metadata(
     )
 
     assert len(calls) == 1
-    assert "Never return patches, diffs, file headers" in calls[0][0]["content"]
+    system_prompt = calls[0][0]["content"]
+    assert "return patches, diffs, file headers" in system_prompt
+    assert "Create and replace must include complete content" in system_prompt
+    assert "Delete should omit content" in system_prompt
+    assert "null or an empty string" in system_prompt
     assert "patch" not in payload["changes"][0]
     assert proposal.changes[0].patch.startswith("--- a/app.py\n+++ b/app.py\n")
 
@@ -965,23 +969,80 @@ def test_model_supplied_patch_metadata_is_rejected(
         )
 
 
-def test_content_presence_rules_and_unknown_top_level_fields(
+@pytest.mark.parametrize("operation", ["create", "replace"])
+def test_create_and_replace_require_content(
     monkeypatch,
     tmp_path: Path,
+    operation: str,
 ) -> None:
-    missing = desired_content_proposal("new.py", "create", None)
+    path = "new.py" if operation == "create" else "app.py"
+    if operation == "replace":
+        (tmp_path / path).write_bytes(b"old\n")
+    missing = desired_content_proposal(path, operation, None)
     with pytest.raises(RuntimeError, match="missing required fields: content"):
         run_content_agent(monkeypatch, tmp_path, missing)
 
-    (tmp_path / "old.py").write_bytes(b"old\n")
-    forbidden = desired_content_proposal("old.py", "delete", "replacement")
-    with pytest.raises(RuntimeError, match="unknown fields: content"):
-        run_content_agent(monkeypatch, tmp_path, forbidden)
 
+def test_unknown_top_level_fields_remain_rejected(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
     unknown = desired_content_proposal("new.py", "create", "new\n")
     unknown["override_policy"] = True
     with pytest.raises(RuntimeError, match="unknown fields: override_policy"):
         run_content_agent(monkeypatch, tmp_path, unknown)
+
+
+@pytest.mark.parametrize(
+    ("include_content", "content"),
+    [(False, None), (True, None), (True, "")],
+)
+def test_delete_compatible_content_forms_normalize_to_no_content(
+    monkeypatch,
+    tmp_path: Path,
+    include_content: bool,
+    content: str | None,
+) -> None:
+    (tmp_path / "old.py").write_bytes(b"old\n")
+    payload = desired_content_proposal("old.py", "delete", None)
+    if include_content:
+        payload["changes"][0]["content"] = content
+
+    proposal = run_content_agent(monkeypatch, tmp_path, payload)
+
+    change = proposal.changes[0]
+    assert change.operation == "delete"
+    assert change.patch == (
+        "--- a/old.py\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-old\n"
+    )
+    assert "content" not in change.__dataclass_fields__
+    assert (tmp_path / "old.py").read_bytes() == b"old\n"
+
+
+@pytest.mark.parametrize("content", ["replacement", " ", "\t\n"])
+def test_delete_nonempty_or_whitespace_content_is_rejected(
+    monkeypatch,
+    tmp_path: Path,
+    content: str,
+) -> None:
+    (tmp_path / "old.py").write_bytes(b"old\n")
+    payload = desired_content_proposal("old.py", "delete", None)
+    payload["changes"][0]["content"] = content
+    with pytest.raises(RuntimeError, match="must be omitted, null, or an empty"):
+        run_content_agent(monkeypatch, tmp_path, payload)
+    assert (tmp_path / "old.py").read_bytes() == b"old\n"
+
+
+def test_delete_still_rejects_unrelated_unknown_fields(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "old.py").write_bytes(b"old\n")
+    payload = desired_content_proposal("old.py", "delete", None)
+    payload["changes"][0]["content"] = None
+    payload["changes"][0]["patch"] = "untrusted"
+    with pytest.raises(RuntimeError, match="unknown fields: patch"):
+        run_content_agent(monkeypatch, tmp_path, payload)
 
 
 @pytest.mark.parametrize("truncated", [True, False])
@@ -1206,6 +1267,67 @@ def test_all_changes_validate_before_snapshots_and_no_mutation_occurs(
     assert project_database.read_bytes() == b"index"
     assert not marker.exists()
     assert not (tmp_path / "empty.py").exists()
+
+
+def test_complete_compatible_flow_is_deterministic_and_read_only(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    app = tmp_path / "app.py"
+    app.write_bytes(b"old\n")
+    obsolete = tmp_path / "obsolete.py"
+    obsolete.write_bytes(b"obsolete\n")
+    git_head = tmp_path / ".git" / "HEAD"
+    git_head.parent.mkdir()
+    git_head.write_bytes(b"ref: refs/heads/main\n")
+    chat_database = tmp_path / "aegis.db"
+    chat_database.write_bytes(b"chat")
+    project_database = tmp_path / "data" / "project_index.db"
+    project_database.parent.mkdir()
+    project_database.write_bytes(b"index")
+    marker = tmp_path / "command-ran"
+    payload = desired_content_proposal("new.py", "create", "created\n")
+    payload["changes"].extend(
+        [
+            {
+                "path": "app.py",
+                "operation": "replace",
+                "reason": "Replace the existing file.",
+                "content": "new\n",
+            },
+            {
+                "path": "obsolete.py",
+                "operation": "delete",
+                "reason": "Remove the obsolete file.",
+                "content": None,
+            },
+        ]
+    )
+    payload["validation_commands"] = [f"touch {marker}"]
+
+    def forbidden_popen(*args, **kwargs):
+        raise AssertionError("Coder proposal generation executed a command.")
+
+    monkeypatch.setattr("subprocess.Popen", forbidden_popen)
+    proposal = run_content_agent(
+        monkeypatch,
+        tmp_path,
+        payload,
+        sources=(retrieved_source("app.py", "old\n"),),
+    )
+
+    assert tuple(change.operation for change in proposal.changes) == (
+        "create",
+        "modify",
+        "delete",
+    )
+    assert not (tmp_path / "new.py").exists()
+    assert app.read_bytes() == b"old\n"
+    assert obsolete.read_bytes() == b"obsolete\n"
+    assert git_head.read_bytes() == b"ref: refs/heads/main\n"
+    assert chat_database.read_bytes() == b"chat"
+    assert project_database.read_bytes() == b"index"
+    assert not marker.exists()
 
 
 def test_create_allows_missing_safe_parents_but_rejects_symlink_parent(

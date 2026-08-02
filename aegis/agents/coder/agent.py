@@ -119,10 +119,11 @@ Required JSON shape:
   "risks": ["review risk"]
 }
 
-Content is required for create and replace and forbidden for delete. Return the
-complete desired file, including its exact blank lines and final-newline state.
-Never return patches, diffs, file headers, hunk headers, coordinates, or line
-counts. Do not include absolute paths or fields outside this schema.
+Create and replace must include complete content, including exact blank lines
+and final-newline state. Delete should omit content; null or an empty string is
+tolerated only for model compatibility and is treated as no content. Never
+return patches, diffs, file headers, hunk headers, coordinates, or line counts.
+Do not include absolute paths or fields outside this schema.
 """.strip()
 
 
@@ -731,6 +732,7 @@ class CoderAgent:
                 raw_change,
                 expected_fields,
                 f"Coder change {index}",
+                optional={"content"} if operation == "delete" else set(),
             )
 
             requested_path = _LegacyPatchCoderAgent._required_string(
@@ -780,6 +782,13 @@ class CoderAgent:
                         "Coder proposal exceeds the total encoded content limit: "
                         f"{total_content_bytes} > "
                         f"{limits.max_total_content_bytes} bytes."
+                    )
+            elif "content" in raw_change:
+                delete_content = raw_change["content"]
+                if delete_content is not None and delete_content != "":
+                    raise RuntimeError(
+                        f"Coder change {index} delete content must be omitted, "
+                        "null, or an empty string."
                     )
 
             original: bytes | None = None
@@ -900,9 +909,12 @@ class CoderAgent:
         value: dict[str, Any],
         expected: set[str],
         label: str,
+        *,
+        optional: set[str] | None = None,
     ) -> None:
         actual = set(value)
-        unknown = sorted(actual - expected)
+        allowed = expected | (optional or set())
+        unknown = sorted(actual - allowed)
         missing = sorted(expected - actual)
         if unknown:
             raise RuntimeError(
@@ -1033,7 +1045,7 @@ class CoderAgent:
         content_sizes = [
             len(change["content"].encode("utf-8"))
             for change in payload["changes"]
-            if "content" in change
+            if change["operation"] in {"create", "replace"}
         ]
         if any(size > limits.max_content_bytes for size in content_sizes):
             raise RuntimeError(
