@@ -14,6 +14,10 @@ class PatchError(RuntimeError):
     """Raised when untrusted unified-diff data is unsafe or inapplicable."""
 
 
+class HunkCountMismatchError(PatchError):
+    """Raised when hunk body counts do not match an otherwise parseable header."""
+
+
 @dataclass(frozen=True, slots=True)
 class HunkLine:
     kind: str
@@ -43,11 +47,90 @@ class _TextLine:
     ending: str
 
 
+@dataclass(frozen=True, slots=True)
+class _HunkCountRecord:
+    line_index: int
+    old_count: int
+    new_count: int
+
+
 def parse_unified_patch(
     patch: str,
     target_path: str,
     operation: str,
 ) -> UnifiedPatch:
+    parsed, _, _ = _scan_unified_patch(
+        patch,
+        target_path,
+        operation,
+        allow_count_mismatch=False,
+    )
+    return parsed
+
+
+def canonicalize_unified_diff_hunk_counts(
+    patch: str,
+    target_path: str,
+    operation: str,
+) -> str:
+    _, count_records, has_count_mismatch = _scan_unified_patch(
+        patch,
+        target_path,
+        operation,
+        allow_count_mismatch=True,
+    )
+    if not has_count_mismatch:
+        raise PatchError("Patch does not contain a hunk count mismatch.")
+
+    logical_lines = patch.splitlines()
+    physical_lines = patch.splitlines(keepends=True)
+    if len(logical_lines) != len(physical_lines):
+        raise PatchError("Patch line structure cannot be preserved safely.")
+
+    canonical_lines = list(physical_lines)
+    for record in count_records:
+        logical = logical_lines[record.line_index]
+        physical = physical_lines[record.line_index]
+        if not physical.startswith(logical):
+            raise PatchError("Patch line endings cannot be preserved safely.")
+        header_match = HUNK_HEADER.fullmatch(logical)
+        if header_match is None:
+            raise PatchError(
+                f"Malformed hunk header at patch line {record.line_index + 1}."
+            )
+        old_count_end = (
+            header_match.end(2)
+            if header_match.group(2) is not None
+            else header_match.end(1)
+        )
+        new_count_end = (
+            header_match.end(4)
+            if header_match.group(4) is not None
+            else header_match.end(3)
+        )
+        canonical_header = (
+            logical[:header_match.end(1)]
+            + f",{record.old_count}"
+            + logical[old_count_end:header_match.end(3)]
+            + f",{record.new_count}"
+            + logical[new_count_end:]
+        )
+        canonical_lines[record.line_index] = (
+            canonical_header + physical[len(logical):]
+        )
+
+    canonical_patch = "".join(canonical_lines)
+    parse_unified_patch(canonical_patch, target_path, operation)
+    return canonical_patch
+
+
+def _scan_unified_patch(
+    patch: str,
+    target_path: str,
+    operation: str,
+    *,
+    allow_count_mismatch: bool,
+) -> tuple[UnifiedPatch, tuple[_HunkCountRecord, ...], bool]:
     if not isinstance(patch, str) or not patch or "\x00" in patch:
         raise PatchError("Patch must be non-empty UTF-8 text.")
     try:
@@ -78,9 +161,12 @@ def parse_unified_patch(
         )
 
     hunks: list[PatchHunk] = []
+    count_records: list[_HunkCountRecord] = []
+    has_count_mismatch = False
     index = 2
     changed_lines = 0
     while index < len(lines):
+        header_index = index
         header_match = HUNK_HEADER.fullmatch(lines[index])
         if header_match is None:
             raise PatchError(
@@ -117,16 +203,32 @@ def parse_unified_patch(
         consumed_old = sum(line.kind in {" ", "-"} for line in hunk_lines)
         produced_new = sum(line.kind in {" ", "+"} for line in hunk_lines)
         if consumed_old != old_count or produced_new != new_count:
-            raise PatchError("Hunk line counts do not match its header.")
-        if not hunk_lines and (old_count or new_count):
+            has_count_mismatch = True
+            if not allow_count_mismatch:
+                raise HunkCountMismatchError(
+                    "Hunk line counts do not match its header."
+                )
+        if not hunk_lines and (consumed_old or produced_new):
             raise PatchError("Hunk contains no patch lines.")
-        hunks.append(
-            PatchHunk(
-                old_start,
-                old_count,
-                new_start,
-                new_count,
-                tuple(hunk_lines),
+        effective_old_count = consumed_old if allow_count_mismatch else old_count
+        effective_new_count = produced_new if allow_count_mismatch else new_count
+        _validate_start(old_start, effective_old_count, "old")
+        _validate_start(new_start, effective_new_count, "new")
+        hunk = PatchHunk(
+            old_start,
+            effective_old_count,
+            new_start,
+            effective_new_count,
+            tuple(hunk_lines),
+        )
+        if hunks:
+            _validate_hunk_order(hunks[-1], hunk, len(hunks) + 1)
+        hunks.append(hunk)
+        count_records.append(
+            _HunkCountRecord(
+                header_index,
+                consumed_old,
+                produced_new,
             )
         )
 
@@ -134,7 +236,11 @@ def parse_unified_patch(
         raise PatchError("Patch must contain at least one hunk.")
     if not changed_lines:
         raise PatchError("Patch does not contain a proposed change.")
-    return UnifiedPatch(old_header, new_header, tuple(hunks))
+    return (
+        UnifiedPatch(old_header, new_header, tuple(hunks)),
+        tuple(count_records),
+        has_count_mismatch,
+    )
 
 
 def apply_unified_patch(
@@ -209,6 +315,28 @@ def _validate_start(start: int, count: int, label: str) -> None:
             raise PatchError(f"Invalid {label}-file hunk start.")
     elif start < 1:
         raise PatchError(f"Invalid {label}-file hunk start.")
+
+
+def _validate_hunk_order(
+    previous: PatchHunk,
+    current: PatchHunk,
+    hunk_number: int,
+) -> None:
+    previous_old_end = _position(previous.old_start, previous.old_count) + (
+        previous.old_count
+    )
+    previous_new_end = _position(previous.new_start, previous.new_count) + (
+        previous.new_count
+    )
+    current_old_start = _position(current.old_start, current.old_count)
+    current_new_start = _position(current.new_start, current.new_count)
+    if (
+        current_old_start < previous_old_end
+        or current_new_start < previous_new_end
+    ):
+        raise PatchError(
+            f"Patch hunk {hunk_number} overlaps or is out of order."
+        )
 
 
 def _position(start: int, count: int) -> int:

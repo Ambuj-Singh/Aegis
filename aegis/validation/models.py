@@ -59,6 +59,8 @@ class ValidationCommandResult:
     stdout_truncated: bool = False
     stderr_truncated: bool = False
     message: str = ""
+    resolved_executable: str | None = None
+    actual_argv: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,4 +68,3 @@ class ValidationRunResult:
     status: str
     results: tuple[ValidationCommandResult, ...]
     not_executed: tuple[str, ...] = ()
-

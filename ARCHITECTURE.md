@@ -29,8 +29,9 @@ CLI code
   -> bounded source retriever
   -> validated Planner agent result (unless `--no-plan`)
   -> Coder agent
-     -> bounded structured JSON proposal validation
-     -> contained target and exact patch-header validation
+     -> bounded desired-content JSON validation
+     -> complete-source, containment, and target-state validation
+     -> deterministic in-memory unified-diff generation and verification
   -> inert human-readable patch and command display
   -> optional approval-gated executor (`--apply`)
      -> strict in-process unified-diff parsing
@@ -76,13 +77,23 @@ wrapper; warnings remain outside model context.
 
 Coder generation is proposal-only. Project metadata, source excerpts, and the
 optional structured planner result use separate untrusted-data boundaries; the
-planner's raw response is never forwarded. Proposed target paths reuse source
-retrieval containment and exclusions. Existing files are required for modify
-and delete; create targets must be absent. Missing create-parent directories
-are allowed only beneath permitted, non-symlink ancestors and are never
-created. Patch validation checks size and exact old/new headers for the declared
-target but does not apply, deeply parse, or simulate diff contents. Suggested
-validation commands are display-only strings and are never executed.
+planner's raw response is never forwarded. The model supplies complete desired
+UTF-8 contents for create and replace operations and no content for delete. It
+cannot supply patch headers, hunks, coordinates, or counts. Proposed target
+paths reuse source-retrieval containment and exclusions. Replacement requires a
+complete, non-truncated retrieved source that exactly matches a fresh no-follow
+read. Delete targets are captured completely; create targets must remain absent.
+Missing create-parent directories are allowed only beneath permitted,
+non-symlink ancestors and are never created during proposal generation.
+
+Aegis generates unified diffs deterministically in memory, emits explicit hunk
+counts, runs the strict parser, and verifies in memory that applying each patch
+produces the exact desired bytes. The existing executor independently repeats
+strict parsing, applicability, containment, and stale-state validation. The
+current patch representation preserves compatible LF/CRLF and final-newline
+states but rejects unrepresentable newline conversions and empty create/delete
+operations. Suggested validation commands are display-only strings until the
+separate approved validation phase.
 
 Execution is never automatic. Without `--apply`, coder output remains a
 read-only proposal. With `--apply`, every change must carry a generation-time

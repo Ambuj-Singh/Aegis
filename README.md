@@ -78,13 +78,21 @@ encoded context limits. Use `--max-files`, `--max-file-bytes`, and
 
 `aegis code` is a strictly read-only proposal command. It always retrieves
 bounded permitted source, runs the validated planner by default, and asks the
-coder model for structured unified-diff proposals. `--no-plan` skips only the
-planner. Proposed patches and validation commands are displayed as untrusted
-review material; Aegis does not apply, simulate, or execute them. A create
+coder model for complete desired UTF-8 file contents. Aegis validates those
+contents and generates canonical unified diffs deterministically. `--no-plan`
+skips only the planner. Generated patches and suggested validation commands are
+displayed as untrusted review material. A create
 proposal may name missing parent directories when every existing ancestor and
 the complete target path are permitted; the command does not create those
 directories. Limits are configurable with the source options plus
 `--max-changes` and `--max-patch-bytes`.
+
+Replacement is allowed only when the complete original file was retrieved
+without truncation and still matches a fresh no-follow read. The current patch
+format preserves representable LF, CRLF, mixed unchanged-line, and final-newline
+states, but rejects newline conversions it cannot reproduce byte-for-byte.
+Empty-file creation and deletion are also rejected by the current strict hunk
+format rather than silently approximated.
 
 Patch application is opt-in with `--apply`. Aegis validates the complete
 proposal and previews all resulting changes before asking for explicit,
@@ -120,7 +128,8 @@ reported as a review failure; an already applied patch remains applied.
 - A planner that parses and validates structured model output.
 - Optional read-only indexed or direct-path project context for planning.
 - Opt-in bounded source retrieval for project-aware planning.
-- Read-only, validated coder patch proposals with optional planner bypass.
+- Read-only desired-content proposals with deterministic Aegis-generated diffs
+  and optional planner bypass.
 - Approval-gated patch preview and application with stale-state protection and
   rollback.
 - Separately approved allowlisted validation with timeouts and bounded output.
@@ -151,7 +160,7 @@ Validation uses a narrow allowlist and never invokes a shell, but approved
 project tests and build scripts execute project-controlled code without an OS or
 network sandbox. Application failures attempt rollback; validation or reviewer
 failures occur after successful application and do not roll back automatically.
-Reviewer verdicts are advisory. Browser, Discord, Git automation, autonomous
+Reviewer verdicts are advisory. Browser, Discord, Git integration, autonomous
 remediation, embeddings, and long-term memory are outside this beta.
 
 Release history is recorded in [CHANGELOG.md](CHANGELOG.md). Run

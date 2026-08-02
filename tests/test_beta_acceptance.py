@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import importlib
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,10 @@ from aegis.project.indexer import ProjectIndexRepository
 
 pytestmark = pytest.mark.beta
 RUNNER = CliRunner()
-GOAL = "Add subtraction and a status module, update tests, then remove legacy."
+GOAL = (
+    "Add subtraction to calculator.py, create status.py, update "
+    "test_calculator.py, then remove legacy.py."
+)
 
 PLAN_RESPONSE = {
     "goal": GOAL,
@@ -72,54 +76,24 @@ def proposal_response(validation_command: str = "") -> dict:
                 "path": "status.py",
                 "operation": "create",
                 "reason": "Expose the requested status.",
-                "patch": (
-                    "--- /dev/null\n+++ b/status.py\n@@ -0,0 +1 @@\n"
-                    '+STATUS = "ready"'
-                ),
+                "content": STATUS_AFTER.decode("utf-8"),
             },
             {
                 "path": "calculator.py",
-                "operation": "modify",
+                "operation": "replace",
                 "reason": "Add subtraction.",
-                "patch": (
-                    "--- a/calculator.py\n+++ b/calculator.py\n"
-                    "@@ -1,2 +1,6 @@\n"
-                    " def add(left: int, right: int) -> int:\n"
-                    "     return left + right\n"
-                    "+\n+\n"
-                    "+def subtract(left: int, right: int) -> int:\n"
-                    "+    return left - right"
-                ),
+                "content": CALCULATOR_AFTER.decode("utf-8"),
             },
             {
                 "path": "test_calculator.py",
-                "operation": "modify",
+                "operation": "replace",
                 "reason": "Cover subtraction and status.",
-                "patch": (
-                    "--- a/test_calculator.py\n+++ b/test_calculator.py\n"
-                    "@@ -1,5 +1,14 @@\n"
-                    "-from calculator import add\n"
-                    "+from calculator import add, subtract\n"
-                    "+from status import STATUS\n"
-                    " \n \n"
-                    " def test_add() -> None:\n"
-                    "     assert add(2, 3) == 5\n"
-                    "+\n+\n"
-                    "+def test_subtract() -> None:\n"
-                    "+    assert subtract(5, 3) == 2\n"
-                    "+\n+\n"
-                    "+def test_status() -> None:\n"
-                    '+    assert STATUS == "ready"'
-                ),
+                "content": TEST_AFTER.decode("utf-8"),
             },
             {
                 "path": "legacy.py",
                 "operation": "delete",
                 "reason": "Remove the obsolete module.",
-                "patch": (
-                    "--- a/legacy.py\n+++ /dev/null\n@@ -1 +0,0 @@\n"
-                    "-LEGACY_MODE = True"
-                ),
             },
         ],
         "validation_commands": commands,
@@ -127,9 +101,13 @@ def proposal_response(validation_command: str = "") -> dict:
     }
 
 
-def review_response(verdict: str = "approve") -> dict:
+def review_response(
+    verdict: str = "approve",
+    validation_assessment: str = "not_run",
+) -> dict:
     return {
         "verdict": verdict,
+        "validation_assessment": validation_assessment,
         "summary": "The applied demo change matches the requested scope.",
         "findings": [],
         "missing_tests": [],
@@ -306,10 +284,47 @@ def test_dry_run_with_validation_and_review_never_writes_or_runs_validation(
     assert_no_runtime_state(demo_project)
 
 
+def test_dry_run_rejects_unable_to_review_for_complete_proposal_evidence(
+    monkeypatch, demo_project: Path
+) -> None:
+    review = review_response("unable_to_review")
+    review["summary"] = (
+        "The validation could not be performed because the patch was not applied "
+        "in dry-run mode."
+    )
+    transport = install_transport(
+        monkeypatch,
+        proposal_response("pytest -q test_calculator.py"),
+        review=review,
+    )
+    before = snapshot(demo_project)
+    result = RUNNER.invoke(
+        app,
+        [
+            "code",
+            GOAL,
+            "--project",
+            str(demo_project),
+            "--apply",
+            "--dry-run",
+            "--validate",
+            "--review",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 1
+    assert transport.calls == ["planner", "coder", "reviewer"]
+    assert snapshot(demo_project) == before
+    assert "Authoritative validation state: skipped_dry_run" in result.output
+    assert "Review unavailable" in result.output
+    assert "evidence is complete and usable" in result.output
+    assert_no_runtime_state(demo_project)
+
+
 def test_apply_and_validation_success(monkeypatch, demo_project: Path) -> None:
     install_transport(
         monkeypatch,
-        proposal_response("pytest -q test_calculator.py"),
+        proposal_response("python -m pytest -q test_calculator.py"),
     )
     result = RUNNER.invoke(
         app,
@@ -325,6 +340,12 @@ def test_apply_and_validation_success(monkeypatch, demo_project: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     assert "Validation passed." in result.output
+    startup_python = Path(sys.executable).absolute()
+    assert f"Resolved executable: {startup_python}" in result.output
+    assert (
+        f'Actual argv: ["{startup_python}", "-m", "pytest", "-q", '
+        '"test_calculator.py"]'
+    ) in result.output
     assert_applied(demo_project)
 
 
@@ -362,6 +383,7 @@ def test_apply_validate_and_review_orders_complete_evidence(
     transport = install_transport(
         monkeypatch,
         proposal_response("pytest -q test_calculator.py"),
+        review=review_response(validation_assessment="passed"),
     )
     result = RUNNER.invoke(
         app,
@@ -383,6 +405,76 @@ def test_apply_validate_and_review_orders_complete_evidence(
         "Read-only review:"
     )
     assert_applied(demo_project)
+
+
+def test_missing_subtract_import_is_blocked_before_apply_validation_and_review(
+    monkeypatch, demo_project: Path
+) -> None:
+    code_module = importlib.import_module("aegis.cli.code")
+
+    class ForbiddenPolicy:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("Blocked proposal must not initialize validation")
+
+    monkeypatch.setattr(code_module, "ValidationPolicy", ForbiddenPolicy)
+    broken = proposal_response("pytest -q test_calculator.py")
+    broken_test = (
+        "from calculator import add\n"
+        "\n"
+        "\n"
+        "def test_add() -> None:\n"
+        "    assert add(2, 3) == 5\n"
+        "\n"
+        "\n"
+        "def test_subtract() -> None:\n"
+        "    assert subtract(5, 3) == 2\n"
+    )
+    broken["changes"][2]["content"] = broken_test
+    review = review_response("request_changes")
+    review["summary"] = "Validation was not run; subtract is unresolved."
+    review["findings"] = [
+        {
+            "severity": "high",
+            "category": "correctness",
+            "path": "test_calculator.py",
+            "title": "Missing subtract import",
+            "details": "The test directly references subtract without defining it.",
+            "recommendation": "Import subtract before applying the proposal.",
+        }
+    ]
+    transport = install_transport(monkeypatch, broken, review=review)
+    before = snapshot(demo_project)
+    database = config.PROJECT_INDEX_DATABASE_PATH
+    database_before = database.read_bytes() if database.exists() else None
+    result = RUNNER.invoke(
+        app,
+        [
+            "code",
+            GOAL,
+            "--project",
+            str(demo_project),
+            "--apply",
+            "--validate",
+            "--review",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 1
+    assert transport.calls == ["planner", "coder", "reviewer"]
+    assert snapshot(demo_project) == before
+    assert database.exists() is (database_before is not None)
+    if database_before is not None:
+        assert database.read_bytes() == database_before
+    assert "[BLOCKING] test_calculator.py:9:12" in result.output
+    assert "python_unresolved_name" in result.output
+    assert "Authoritative validation state: not_requested" in result.output
+    assert "Validation assessment: not_run" in result.output
+    assert "Apply this proposal?" not in result.output
+    assert "Proposal applied successfully" not in result.output
+    assert "Validation passed" not in result.output
+    assert '"reason":"blocked_before_validation"' in transport.review_evidence[0]
+    assert '"path":"test_calculator.py"' in transport.review_evidence[0]
+    assert_no_runtime_state(demo_project)
 
 
 def test_malformed_review_after_apply_does_not_roll_back(

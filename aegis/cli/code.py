@@ -1,5 +1,8 @@
+import json
+
 import typer
 
+from aegis.analysis import PythonStaticAnalyzer, StaticAnalysisResult
 from aegis.agents.coder import (
     DEFAULT_MAX_CHANGES,
     DEFAULT_MAX_PATCH_BYTES,
@@ -183,6 +186,7 @@ def code(
             project_context=context_result.context,
             source_context=source_result.context,
             retriever=retriever,
+            retrieved_sources=source_result.files,
             plan=execution_plan,
             limits=CoderLimits(
                 max_changes=max_changes,
@@ -193,15 +197,54 @@ def code(
         _fail(f"Coder error: {exc}")
 
     _render_proposal(proposal, proposal_only=not apply)
+    executor = PatchExecutor(context_result.project_root, retriever=retriever)
+    try:
+        preview = executor.preview(proposal)
+    except ExecutionError as exc:
+        _fail(f"Execution preview error: {exc}")
+    try:
+        static_analysis = PythonStaticAnalyzer().analyze(preview)
+    except RuntimeError as exc:
+        _fail(f"Static analysis error: {exc}")
+    _render_static_diagnostics(static_analysis)
+
+    if static_analysis.has_blocking:
+        if review:
+            _render_validation_state(
+                "not_requested",
+                "blocked_before_validation",
+            )
+            _run_review(
+                goal,
+                execution_plan,
+                proposal,
+                source_result.context,
+                retriever,
+                validation_state="not_requested",
+                validation_reason="blocked_before_validation",
+                static_analysis=static_analysis,
+            )
+        typer.secho(
+            "Application blocked by static diagnostics. No files were modified "
+            "and no commands were executed.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
     if not apply:
-        if review and not _run_review(
-            goal,
-            execution_plan,
-            proposal,
-            source_result.context,
-            retriever,
-        ):
-            raise typer.Exit(code=1)
+        if review:
+            _render_validation_state("not_requested", None)
+            if not _run_review(
+                goal,
+                execution_plan,
+                proposal,
+                source_result.context,
+                retriever,
+                validation_state="not_requested",
+                static_analysis=static_analysis,
+            ):
+                raise typer.Exit(code=1)
         return
 
     typer.echo()
@@ -210,12 +253,6 @@ def code(
         fg=typer.colors.YELLOW,
         err=True,
     )
-    executor = PatchExecutor(context_result.project_root, retriever=retriever)
-    try:
-        preview = executor.preview(proposal)
-    except ExecutionError as exc:
-        _fail(f"Execution preview error: {exc}")
-
     _render_execution_preview(preview)
     if dry_run:
         typer.echo()
@@ -223,10 +260,14 @@ def code(
             "Dry run complete. No files or directories were modified, and no "
             "commands were executed."
         )
+        dry_run_state = "skipped_dry_run" if validate else "not_requested"
+        dry_run_reason = "dry_run_did_not_apply_patch" if validate else None
         if validate:
             typer.echo(
                 "Validation skipped because dry-run mode did not apply the patch."
             )
+        if review or validate:
+            _render_validation_state(dry_run_state, dry_run_reason)
         if review and not _run_review(
             goal,
             execution_plan,
@@ -239,6 +280,9 @@ def code(
                 if validate
                 else None
             ),
+            validation_state=dry_run_state,
+            validation_reason=dry_run_reason,
+            static_analysis=static_analysis,
         ):
             raise typer.Exit(code=1)
         return
@@ -275,6 +319,7 @@ def code(
     _render_execution_result(result, validation_pending=validate)
     if not validate:
         if review:
+            _render_validation_state("not_requested", None)
             refreshed_source = _refresh_review_source(retriever, goal)
             if not _run_review(
                 goal,
@@ -283,6 +328,8 @@ def code(
                 refreshed_source,
                 retriever,
                 execution_result=result,
+                validation_state="not_requested",
+                static_analysis=static_analysis,
             ):
                 typer.secho(
                     "Patch remains applied. Review was unavailable; no rollback "
@@ -296,6 +343,9 @@ def code(
     classifications = ()
     validation_result = None
     validation_skipped_reason = None
+    validation_state = "not_requested"
+    validation_reason = None
+    validation_commands_executed = False
     validation_failed = False
     try:
         validation_limits = ValidationLimits(
@@ -312,10 +362,13 @@ def code(
             fg=typer.colors.RED,
             err=True,
         )
-        if not review:
-            raise typer.Exit(code=1)
         validation_skipped_reason = "Validation policy initialization failed."
+        validation_state = "rejected"
+        validation_reason = "validation_policy_initialization_failed"
         validation_failed = True
+        if not review:
+            _render_validation_state(validation_state, validation_reason)
+            raise typer.Exit(code=1)
 
     if not validation_failed:
         classifications = validation_policy.classify_all(
@@ -324,19 +377,25 @@ def code(
         _render_validation_classifications(classifications)
         if not classifications:
             validation_skipped_reason = "No suggested commands were provided."
+            validation_state = "not_requested"
+            validation_reason = "no_validation_commands"
             typer.echo("Validation skipped: no suggested commands were provided.")
             if not review:
+                _render_validation_state(validation_state, validation_reason)
                 return
         elif not yes and not typer.confirm(
             "Run the allowed validation commands?",
             default=False,
         ):
             validation_skipped_reason = "Validation was skipped by the user."
+            validation_state = "skipped_by_user"
+            validation_reason = "validation_declined_by_user"
             typer.echo(
                 "Patch applied. Validation skipped by user; no validation commands "
                 "were executed."
             )
             if not review:
+                _render_validation_state(validation_state, validation_reason)
                 return
         else:
             validation_result = ValidationRunner(
@@ -347,7 +406,14 @@ def code(
                 continue_on_failure=continue_on_validation_failure,
             )
             _render_validation_result(validation_result)
+            validation_state = _validation_state_from_result(validation_result)
+            validation_reason = "validation_commands_completed"
+            validation_commands_executed = _commands_were_executed(
+                validation_result
+            )
             validation_failed = validation_result.status == "failed"
+
+    _render_validation_state(validation_state, validation_reason)
 
     if review:
         refreshed_source = _refresh_review_source(retriever, goal)
@@ -362,6 +428,10 @@ def code(
             validation_classifications=classifications,
             validation_result=validation_result,
             validation_skipped_reason=validation_skipped_reason,
+            validation_state=validation_state,
+            validation_reason=validation_reason,
+            validation_commands_executed=validation_commands_executed,
+            static_analysis=static_analysis,
         )
         if not review_succeeded:
             typer.secho(
@@ -415,6 +485,10 @@ def _run_review(
     validation_classifications=(),
     validation_result=None,
     validation_skipped_reason=None,
+    validation_state="not_requested",
+    validation_reason=None,
+    validation_commands_executed=False,
+    static_analysis=None,
 ) -> bool:
     try:
         result = ReviewerAgent().review(
@@ -428,6 +502,10 @@ def _run_review(
             validation_classifications=validation_classifications,
             validation_result=validation_result,
             validation_skipped_reason=validation_skipped_reason,
+            validation_state=validation_state,
+            validation_reason=validation_reason,
+            validation_commands_executed=validation_commands_executed,
+            static_analysis=static_analysis,
         )
     except (RuntimeError, ValueError) as exc:
         typer.secho(
@@ -444,6 +522,7 @@ def _render_review(result: ReviewResult) -> None:
     typer.echo()
     typer.echo("Read-only review:")
     typer.echo(f"Verdict: {result.verdict}")
+    typer.echo(f"Validation assessment: {result.validation_assessment}")
     typer.echo(f"Summary: {result.summary}")
 
     typer.echo("Findings:")
@@ -528,6 +607,51 @@ def _render_execution_preview(preview) -> None:
             typer.echo(f"- {operation}: {path}")
 
 
+def _render_static_diagnostics(result: StaticAnalysisResult) -> None:
+    typer.echo()
+    typer.echo("Static diagnostics (read-only):")
+    if not result.diagnostics:
+        typer.echo("- None")
+        return
+    for diagnostic in result.diagnostics:
+        level = "BLOCKING" if diagnostic.blocking else "INFORMATIONAL"
+        location = diagnostic.path
+        if diagnostic.line:
+            location += f":{diagnostic.line}"
+            if diagnostic.column:
+                location += f":{diagnostic.column}"
+        typer.echo(
+            f"- [{level}] {location} [{diagnostic.code}] "
+            f"{diagnostic.message}"
+        )
+
+
+def _render_validation_state(state: str, reason: str | None) -> None:
+    typer.echo(f"Authoritative validation state: {state}")
+    if reason:
+        typer.echo(f"Validation state reason: {reason}")
+
+
+def _validation_state_from_result(result) -> str:
+    if any(item.timed_out for item in result.results):
+        return "timed_out"
+    if any(item.status == "rejected" for item in result.results):
+        return "rejected"
+    if result.status == "passed" and all(
+        item.status == "passed" for item in result.results
+    ):
+        return "passed"
+    return "failed"
+
+
+def _commands_were_executed(result) -> bool:
+    return any(
+        item.started_at_utc is not None
+        and item.status not in {"rejected", "launch_failed"}
+        for item in result.results
+    )
+
+
 def _render_execution_result(result, *, validation_pending: bool = False) -> None:
     typer.echo()
     typer.echo("Proposal applied successfully.")
@@ -555,6 +679,19 @@ def _render_validation_classifications(classifications) -> None:
     for classification in classifications:
         label = "ALLOWED" if classification.allowed else "REJECTED"
         typer.echo(f"- [{label}] {classification.command}")
+        typer.echo(f"  Suggested command: {classification.command}")
+        typer.echo(
+            "  Classified argv: "
+            + json.dumps(list(classification.argv), ensure_ascii=False)
+        )
+        typer.echo(
+            "  Resolved executable: "
+            + (
+                str(classification.executable.path)
+                if classification.executable is not None
+                else "None"
+            )
+        )
         typer.echo(f"  {classification.reason}")
         for warning in classification.warnings:
             typer.secho(f"  Warning: {warning}", fg=typer.colors.YELLOW)
@@ -566,6 +703,14 @@ def _render_validation_result(result) -> None:
     for command_result in result.results:
         typer.echo()
         typer.echo(f"Command: {command_result.command}")
+        typer.echo(f"Suggested command: {command_result.command}")
+        typer.echo(
+            f"Resolved executable: {command_result.resolved_executable}"
+        )
+        typer.echo(
+            "Actual argv: "
+            + json.dumps(list(command_result.actual_argv), ensure_ascii=False)
+        )
         typer.echo(f"Status: {command_result.status}")
         if command_result.started_at_utc:
             typer.echo(f"Started UTC: {command_result.started_at_utc}")

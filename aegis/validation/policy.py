@@ -57,6 +57,7 @@ MYPY_FLAGS = frozenset(
 RUFF_FLAGS = frozenset({"-q", "--quiet", "--no-cache"})
 GRADLE_FLAGS = frozenset({"--offline", "--no-daemon", "--stacktrace", "--info", "--quiet"})
 MAVEN_FLAGS = frozenset({"--offline", "-o", "-q", "--batch-mode", "-B"})
+TRUSTED_STARTUP_INTERPRETER = Path(os.path.abspath(sys.executable))
 
 
 class ValidationPolicyError(RuntimeError):
@@ -77,6 +78,7 @@ class ValidationPolicy:
         root_state = self.root.stat()
         self.root_identity = (root_state.st_dev, root_state.st_ino)
         self.limits = limits or ValidationLimits()
+        self.startup_interpreter = TRUSTED_STARTUP_INTERPRETER
         self.search_directories = self._search_directories()
         self.environment = self._sanitized_environment()
 
@@ -172,7 +174,14 @@ class ValidationPolicy:
             raise ValidationPolicyError("Rejected command cannot be launched.")
         self._validate_root()
         expected = classification.executable
-        current = self._identity_for_path(expected.path)
+        if classification.argv and classification.argv[0] in {"python", "python3"}:
+            if expected.path != self.startup_interpreter:
+                raise ValidationPolicyError(
+                    "Python validation interpreter does not match Aegis startup."
+                )
+            current = self._startup_interpreter_identity()
+        else:
+            current = self._identity_for_path(expected.path)
         if current != expected:
             raise ValidationPolicyError(
                 "Executable or wrapper identity changed after classification."
@@ -372,8 +381,7 @@ class ValidationPolicy:
 
     def _executable_identity(self, executable: str) -> ExecutableIdentity:
         if executable in {"python", "python3"}:
-            path = Path(sys.executable).resolve()
-            return self._identity_for_path(path)
+            return self._startup_interpreter_identity()
         found = shutil.which(executable, path=os.pathsep.join(map(str, self.search_directories)))
         if found is None:
             raise ValidationPolicyError(f"Allowed executable is not installed: {executable}")
@@ -381,6 +389,29 @@ class ValidationPolicy:
         if path.is_symlink():
             raise ValidationPolicyError(f"Symlinked executable is rejected: {executable}")
         return self._identity_for_path(path)
+
+    def _startup_interpreter_identity(self) -> ExecutableIdentity:
+        path = self.startup_interpreter
+        if not path.is_absolute():
+            raise ValidationPolicyError(
+                "Aegis startup interpreter is not an absolute path."
+            )
+        self._reject_path_symlinks(path.parent)
+        try:
+            resolved_target = path.resolve(strict=True)
+        except OSError as exc:
+            raise ValidationPolicyError(
+                f"Unable to resolve Aegis startup interpreter: {exc}"
+            ) from exc
+        target_identity = self._identity_for_path(resolved_target)
+        return ExecutableIdentity(
+            path,
+            target_identity.device,
+            target_identity.inode,
+            target_identity.size,
+            target_identity.mtime_ns,
+            target_identity.sha256,
+        )
 
     def _identity_for_path(
         self,
@@ -448,7 +479,7 @@ class ValidationPolicy:
 
     def _search_directories(self) -> tuple[Path, ...]:
         candidates = (
-            Path(sys.executable).parent,
+            self.startup_interpreter.parent,
             Path("/usr/local/bin"),
             Path("/usr/bin"),
             Path("/bin"),

@@ -129,6 +129,7 @@ class ValidationRunner:
             )
 
         argv = [str(executable), *classification.argv[1:]]
+        actual_argv = tuple(argv)
         started_at = datetime.now(timezone.utc).isoformat()
         started = time.monotonic()
         process = None
@@ -151,6 +152,8 @@ class ValidationRunner:
                 started_at_utc=started_at,
                 duration_seconds=time.monotonic() - started,
                 message=str(exc),
+                resolved_executable=str(executable),
+                actual_argv=actual_argv,
             )
 
         if process.stdout is None or process.stderr is None:
@@ -162,6 +165,8 @@ class ValidationRunner:
                 started_at_utc=started_at,
                 duration_seconds=time.monotonic() - started,
                 message="Validation process did not expose output pipes.",
+                resolved_executable=str(executable),
+                actual_argv=actual_argv,
             )
 
         stdout_capture = _BoundedCapture(self.limits.max_output_bytes)
@@ -227,6 +232,8 @@ class ValidationRunner:
             stdout_truncated=stdout_capture.truncated,
             stderr_truncated=stderr_capture.truncated,
             message=message,
+            resolved_executable=str(executable),
+            actual_argv=actual_argv,
         )
 
     @staticmethod

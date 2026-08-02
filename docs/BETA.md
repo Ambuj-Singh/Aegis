@@ -62,16 +62,16 @@ python -m pytest -q "$demo_root/test_calculator.py"
 
 aegis project scan "$demo_root"
 aegis plan \
-  "Add subtraction and a status module, then remove the legacy module" \
+  "Add subtraction to calculator.py, create status.py, update test_calculator.py, then remove legacy.py" \
   --project "$demo_root" --with-source
 aegis code \
-  "Add subtraction and a status module, then remove the legacy module" \
+  "Add subtraction to calculator.py, create status.py, update test_calculator.py, then remove legacy.py" \
   --project "$demo_root"
 aegis code \
-  "Add subtraction and a status module, then remove the legacy module" \
+  "Add subtraction to calculator.py, create status.py, update test_calculator.py, then remove legacy.py" \
   --project "$demo_root" --review
 aegis code \
-  "Add subtraction and a status module, then remove the legacy module" \
+  "Add subtraction to calculator.py, create status.py, update test_calculator.py, then remove legacy.py" \
   --project "$demo_root" --apply --dry-run
 ```
 
@@ -89,9 +89,14 @@ The intended demonstration outcome is:
 - Tests: `python -m pytest -q test_calculator.py` passes after
   `test_calculator.py` is updated to cover subtraction and status.
 
-Model-generated patches are not byte-for-byte deterministic. The automated beta
-acceptance suite uses deterministic model transport stubs to reproduce the exact
-create/modify/delete result without touching the checked-in demo.
+The model proposes complete desired UTF-8 contents; Aegis generates the unified
+diffs deterministically and verifies their exact in-memory results. Replacement
+targets must have been retrieved completely. The current patch representation
+rejects unrepresentable newline conversions and empty-file create/delete
+operations. The automated beta acceptance suite uses deterministic model
+transport stubs to reproduce the exact create/replace/delete result without
+touching the checked-in demo. Git integration is planned as a separate milestone
+and is not part of this workflow.
 
 ## Workflow behavior
 
