@@ -57,6 +57,16 @@ CLI tools
 CLI project commands / project scanner-indexer Python API
   -> recursive metadata scanner
   -> separate sqlite3 project-index store
+
+CLI run commands
+  -> RunService
+     -> immutable RunSpecification + mutable RunState
+     -> fixed lifecycle, budget, progress, lease, and terminal precedence
+     -> one atomic typed controller safe point
+     -> bounded exact-action approval request lifecycle
+     -> RunStore
+        -> per-run revision CAS under POSIX advisory lock
+        -> canonical checksummed JSON and same-directory atomic replacement
 ```
 
 The `project scan` command uses only the scanner and does not construct or write
@@ -146,12 +156,109 @@ unchanged.
 
 - `aegis.db`: SQLAlchemy tables `sessions` and `messages` for chat history.
 - `data/project_index.db`: raw sqlite3 table `indexed_projects`.
+- `$XDG_STATE_HOME/aegis/runs/*.json` (or `~/.local/state/aegis/runs`):
+  independent bounded run-control records. An absolute
+  `AEGIS_RUN_STATE_ROOT` overrides the Aegis state root.
 
 The stores intentionally remain separate. Their paths are defined centrally in
 `aegis.config`. Schema initialization is explicit and occurs when the relevant
 persistence component is instantiated, not during informational imports.
 The project root defaults to the current working directory and can be overridden
 with `AEGIS_PROJECT_ROOT`.
+
+### Bounded run-control foundation
+
+Run IDs, canonical UTC-millisecond timestamps, revisions, audit sequence
+numbers, and progress iteration numbers are assigned by `RunService`. Creation
+requests cannot choose filesystem-facing identity or ordering fields. The
+immutable specification contains the goal, domain, opaque resource scopes,
+exact authorization grants, criterion definitions, and budget limits. Mutable
+state contains lifecycle/control state, usage, active-runtime accounting,
+criterion evaluations, monotonic counters, computed progress, lease state, and
+bounded audit/progress evidence and one-time approval records.
+
+`blocked` is recoverable and holds no lease. Terminal states are `succeeded`,
+`failed`, `stagnated`, `budget_exhausted`, and `cancelled`. At an atomic
+controller safe point, fixed precedence is stop, successful required criteria,
+unrecoverable failure, stagnation, unavailable next-action budget, then
+temporary blocking. Empty required-criterion sets need an explicit trusted
+`goal_complete` declaration and never succeed merely by being empty.
+Next-action requirements are typed trusted-controller data, not model JSON or
+prose. One safe point validates and commits runtime, budgets, criterion state,
+progress, lease renewal, audit evidence, and lifecycle as one revision; any
+invalid field rejects the complete non-expiry mutation.
+
+Active runtime is persisted as accumulated integer milliseconds plus the
+current running interval start. Paused and blocked time is excluded. Exact-limit
+results may be recorded and may succeed. A worker mutation after the deadline
+rejects its payload while atomically capping runtime at the configured maximum,
+clearing the lease, and applying stop/success/exhaustion precedence. Status
+computes deadline state ephemerally without writing.
+
+Run audit and progress windows contain at most 128 and 32 recent entries. Older
+entries are folded during the same atomic mutation into separate chains:
+
+```text
+SHA256(versioned_domain_prefix || previous_32_byte_digest || canonical_entry)
+```
+
+The initial digest is `SHA256(versioned_domain_prefix)`. Audit uses
+`AEGIS-RUN-AUDIT-ARCHIVE-V1\0`; progress uses
+`AEGIS-RUN-PROGRESS-ARCHIVE-V1\0`; approvals use
+`AEGIS-RUN-APPROVAL-ARCHIVE-V1\0`. Archived counts make compaction explicit,
+and the chains cannot mix domains. These hashes and the state-envelope checksum
+detect corruption only; they do not authenticate a record against an attacker
+who can rewrite the directory.
+
+Mutation uses bounded canonical JSON, a 2 MiB exact file limit, POSIX `fcntl`
+locks, no-follow regular-file checks, restrictive modes, file and directory
+`fsync`, and same-directory atomic replacement. This implementation is
+explicitly POSIX/WSL-only and fails closed without the required primitives.
+Unlocked read-only status can see a complete old or complete new per-run file,
+never a partial replacement; it is not a transaction across multiple runs.
+Status/list never creates directories or lock files and never recovers leases.
+List is UUID-filename-only, ordered, limited, cursor-based, and scan-bounded.
+
+A lease requires matching ID and owner for worker mutations; PID is diagnostic
+only. It is concurrency coordination, not protection from another process under
+the same OS account. Normal CLI output hides lease identity, owner, PID, opaque
+locators, criterion evidence, and authorization internals. Default status shows
+only a goal SHA-256 and byte count; list never displays goal text. Run records
+are not secret storage, and goals, locators, criterion descriptions, and
+evidence must not contain credentials or other secrets.
+
+### Exact-action approvals
+
+The immutable authorization manifest is never changed by an approval. An
+already authorized capability/scope pair needs no approval record. When trusted
+controller code identifies an action outside the manifest, it supplies a typed
+bounded action descriptor containing a capability, existing scope ID, action
+type, and canonical scalar metadata. `RunService` computes a domain-neutral
+SHA-256 fingerprint over the run ID and canonical descriptor. The metadata is
+not persisted; records contain only the fingerprint and a bounded safe summary.
+They must not contain raw commands, source, patches, prompts, credentials,
+messages, file contents, or unrestricted payloads.
+
+Creating a request, changing the run to `blocked/approval_pending`, accruing
+runtime, clearing the lease, appending audit evidence, and assigning the request
+UUID/timestamps occur under one lock and revision write. Public approval and
+rejection require revision CAS and confirmation. Approval leaves the run
+blocked and eligible only for a later explicit internal resume; rejection uses
+`approval_rejected`. Status/list expiry detection is read-only, while explicit
+internal expiry processing atomically finalizes eligible pending and
+approved-but-unconsumed records. The expiry boundary is inclusive: a request is
+unusable when the service clock is equal to or later than `expires_at_utc`.
+Terminal transitions explicitly cancel any remaining pending or
+approved-but-unconsumed request in the same revision.
+
+An approved request is usable once, before expiry, and only when a typed future
+controller call recomputes the same capability, scope, action type, and action
+fingerprint for the same run. A mismatch leaves it approved and unconsumed.
+Consumption records an audit event but executes no action. Retained approvals
+are bounded to 128, pending approvals to 32, and final records compact through
+their own domain-separated archive chain. Pending and unexpired approved
+records are retained; explicitly expired approved records are final and
+compactable.
 
 The Ollama endpoint and configured model names retain local defaults and may be
 overridden with `AEGIS_OLLAMA_URL`, `AEGIS_FAST_MODEL`,
@@ -171,3 +278,8 @@ Discord, browser and Git integrations, vision input, autonomous tool use,
 reviewer-driven remediation, broader sandboxing, additional specialist agents,
 long-term memory agents, and executable skills are future work. Remaining empty
 package directories are placeholders, not working components.
+
+The run foundation does not include a worker, scheduler, daemon, retry loop,
+model invocation, command execution, networking, Git operation, checkpoint, or
+autonomous patch application. Controller-only methods remain internal until a
+separately reviewed controller exists.
