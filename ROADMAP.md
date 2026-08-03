@@ -37,14 +37,16 @@
 - [x] One bounded production iteration worker inside disposable workspaces
 - [x] Loopback-only bounded Ollama proposal access with durable pre-action accounting
 - [x] Crash-recoverable application transaction and deterministic evidence review
+- [x] Fail-closed behavioral-sandbox policy, persistence, selection, receipts and worker integration
+- [x] Active Linux capability detection and trusted-runtime identity contract
 
 ## Incomplete or disabled
 
 - [ ] Safe terminal execution model (current tool is not registered)
 - [ ] Vision input path
 - [ ] Explicit chat session selection and lifecycle commands
-- [ ] OS-level validation sandbox and network isolation
-- [ ] Sandboxed project-test execution beyond the trusted Python-syntax recipe
+- [ ] Provisioned and verified production sandbox supervisor/runtime on a supported host
+- [ ] Real-host evidence for sandboxed project-test execution beyond syntax checking
 - [ ] Public workspace creation, checkpoint creation, restore, and recovery
 - [ ] Native Git worktree/checkpoint adapter
 

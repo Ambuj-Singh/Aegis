@@ -7,6 +7,13 @@ from enum import StrEnum
 import hashlib
 import re
 from typing import Any
+
+from aegis.sandbox.models import (
+    FinalizedValidationReceipt,
+    MAX_RECENT_RECEIPTS,
+    ValidationReceiptArchive,
+    ValidationTransaction,
+)
 from uuid import UUID
 
 
@@ -532,6 +539,9 @@ class WorkspaceRecord:
     restore_transaction: RestoreTransaction | None
     discard_transaction: DiscardTransaction | None
     application_transaction: ApplicationTransaction | None
+    validation_transaction: ValidationTransaction | None
+    validation_receipt_archive: ValidationReceiptArchive
+    recent_validation_receipts: tuple[FinalizedValidationReceipt, ...]
     audit: tuple[WorkspaceAuditEvent, ...]
     next_audit_sequence: int
     retired_controller_checkpoint_archive: RetiredControllerCheckpointArchive
@@ -625,6 +635,24 @@ class WorkspaceRecord:
             raise WorkspaceValidationError(
                 "application transaction requires leased or recovery lifecycle"
             )
+        if self.validation_transaction is not None and not isinstance(
+            self.validation_transaction, ValidationTransaction
+        ):
+            raise WorkspaceValidationError("validation transaction must be typed")
+        if self.validation_transaction is not None and self.lifecycle not in {
+            WorkspaceLifecycle.LEASED,
+            WorkspaceLifecycle.RECOVERY_REQUIRED,
+        }:
+            raise WorkspaceValidationError(
+                "validation transaction requires leased or recovery lifecycle"
+            )
+        if not isinstance(self.validation_receipt_archive, ValidationReceiptArchive):
+            raise WorkspaceValidationError("validation receipt archive must be typed")
+        if len(self.recent_validation_receipts) > MAX_RECENT_RECEIPTS:
+            raise WorkspaceValidationError("too many recent validation receipts")
+        receipt_ids = [item.receipt_id for item in self.recent_validation_receipts]
+        if len(receipt_ids) != len(set(receipt_ids)):
+            raise WorkspaceValidationError("duplicate recent validation receipt")
         if len(self.audit) > MAX_AUDIT_EVENTS:
             raise WorkspaceValidationError("too many workspace audit events")
         if self.next_audit_sequence < len(self.audit) + 1:
@@ -670,6 +698,15 @@ class WorkspaceRecord:
                 if self.application_transaction is None
                 else self.application_transaction.to_dict()
             ),
+            "validation_transaction": (
+                None
+                if self.validation_transaction is None
+                else self.validation_transaction.to_dict()
+            ),
+            "validation_receipt_archive": self.validation_receipt_archive.to_dict(),
+            "recent_validation_receipts": [
+                item.to_dict() for item in self.recent_validation_receipts
+            ],
             "revision": self.revision,
             "run_id": self.run_id,
             "source_fingerprint": self.source_fingerprint,

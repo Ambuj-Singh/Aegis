@@ -28,6 +28,7 @@ from aegis.runs.models import (
 )
 from aegis.runs.service import RunService, RunServiceError
 from aegis.runs.store import RunConflictError, canonical_json_bytes, canonical_run_id
+from aegis.sandbox.service import SandboxService, SandboxServiceError
 from aegis.workspaces.models import (
     MAX_CHECKPOINTS_PER_WORKSPACE,
     CheckpointKind,
@@ -91,6 +92,9 @@ class _ControllerActionMeter:
         transaction_id: str | None = None,
         proposal_digest: str | None = None,
         evidence_digest: str | None = None,
+        validation_transaction_id: str | None = None,
+        sandbox_policy_digest: str | None = None,
+        validation_receipt_id: str | None = None,
     ) -> None:
         run = self.controller.runs.store.read(self.run_id)
         attempt = run.state.controller_attempt
@@ -108,6 +112,9 @@ class _ControllerActionMeter:
             application_transaction_id=transaction_id,
             proposal_digest=proposal_digest,
             final_evidence_digest=evidence_digest,
+            validation_transaction_id=validation_transaction_id,
+            sandbox_policy_digest=sandbox_policy_digest,
+            validation_receipt_id=validation_receipt_id,
         )
 
 
@@ -245,6 +252,7 @@ class ControllerService:
             _production_callback=production_callback,
             _worker_policy_digest=policy.digest,
             _lease_duration=PRODUCTION_LEASE_SECONDS,
+            _sandbox_service=getattr(worker, "sandbox_service", None),
         )
         result = holder.get("result")
         return ControllerOutcome(
@@ -269,6 +277,7 @@ class ControllerService:
         _production_callback: Callable[[], IterationResult] | None = None,
         _worker_policy_digest: str | None = None,
         _lease_duration: int = 60,
+        _sandbox_service: SandboxService | None = None,
     ) -> ControllerOutcome:
         run_id = canonical_run_id(run_id)
         workspace_id = canonical_run_id(workspace_id)
@@ -389,6 +398,30 @@ class ControllerService:
                     run,
                     workspace,
                 )
+            if workspace.validation_transaction is not None:
+                if _sandbox_service is None:
+                    return self._finish_with_run_lease(
+                        ControllerOutcomeCode.WORKSPACE_RECOVERY_REQUIRED,
+                        invocation_id,
+                        started,
+                        committed,
+                        run,
+                        workspace,
+                    )
+                try:
+                    workspace = _sandbox_service.recover(
+                        workspace_id, expected_revision=workspace.revision
+                    )
+                    reconciliations += 1
+                except (SandboxServiceError, WorkspaceConflictError, WorkspaceServiceError):
+                    return self._finish_with_run_lease(
+                        ControllerOutcomeCode.WORKSPACE_RECOVERY_REQUIRED,
+                        invocation_id,
+                        started,
+                        committed,
+                        run,
+                        self.workspaces.store.read(workspace_id),
+                    )
             try:
                 recovered = self.workspaces.recover_stale_lease(
                     workspace_id,
@@ -410,6 +443,23 @@ class ControllerService:
                     self.workspaces.store.read(workspace_id),
                 )
 
+        if workspace.lifecycle is WorkspaceLifecycle.RECOVERY_REQUIRED and workspace.validation_transaction is not None:
+            if _sandbox_service is None:
+                return self._finish_with_run_lease(
+                    ControllerOutcomeCode.WORKSPACE_RECOVERY_REQUIRED,
+                    invocation_id, started, committed, run, workspace,
+                )
+            try:
+                workspace = _sandbox_service.recover(
+                    workspace_id, expected_revision=workspace.revision
+                )
+                reconciliations += 1
+            except (SandboxServiceError, WorkspaceConflictError, WorkspaceServiceError):
+                return self._finish_with_run_lease(
+                    ControllerOutcomeCode.WORKSPACE_RECOVERY_REQUIRED,
+                    invocation_id, started, committed, run,
+                    self.workspaces.store.read(workspace_id),
+                )
         if (
             workspace.lifecycle is WorkspaceLifecycle.RECOVERY_REQUIRED
             and workspace.application_transaction is not None

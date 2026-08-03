@@ -140,6 +140,10 @@ class WorkspaceRootCapability:
             self.__baseline_checkpoint_id,
         )
 
+    def _advance_revision(self, revision: int) -> None:
+        """Workspace-owned services use this after an authorized CAS sequence."""
+        self.__revision = revision
+
 
 def _issue(service: "WorkspaceService", **values: object) -> WorkspaceRootCapability:
     return WorkspaceRootCapability(_ISSUER, service, **values)  # type: ignore[arg-type]

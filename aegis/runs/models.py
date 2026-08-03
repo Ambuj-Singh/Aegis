@@ -705,6 +705,11 @@ class ControllerAttempt:
     worker_phase: str | None = None
     worker_outcome_code: str | None = None
     final_evidence_digest: str | None = None
+    validation_transaction_id: str | None = None
+    sandbox_policy_digest: str | None = None
+    validation_receipt_id: str | None = None
+    charged_sandbox_creations: int = 0
+    charged_validation_processes: int = 0
 
     def __post_init__(self) -> None:
         for value, name in (
@@ -752,6 +757,8 @@ class ControllerAttempt:
             0,
             3,
         )
+        _bounded_int(self.charged_sandbox_creations, "charged sandbox creations", 0, 1)
+        _bounded_int(self.charged_validation_processes, "charged validation processes", 0, 2)
         if self.application_transaction_id is not None:
             try:
                 from uuid import UUID
@@ -762,6 +769,19 @@ class ControllerAttempt:
                 raise RunValidationError(
                     "application transaction ID must be a canonical UUID"
                 ) from exc
+        for value, name in (
+            (self.validation_transaction_id, "validation transaction ID"),
+            (self.validation_receipt_id, "validation receipt ID"),
+        ):
+            if value is not None:
+                try:
+                    from uuid import UUID
+                    if str(UUID(value)) != value:
+                        raise ValueError
+                except (ValueError, TypeError, AttributeError) as exc:
+                    raise RunValidationError(f"{name} must be a canonical UUID") from exc
+        if self.sandbox_policy_digest is not None:
+            validate_sha256(self.sandbox_policy_digest, "sandbox policy digest")
         for value, name, maximum in (
             (self.worker_phase, "worker phase", MAX_WORKER_PHASE_BYTES),
             (self.worker_outcome_code, "worker outcome", MAX_WORKER_OUTCOME_BYTES),
@@ -782,6 +802,11 @@ class ControllerAttempt:
             self.worker_phase,
             self.worker_outcome_code,
             self.final_evidence_digest,
+            self.validation_transaction_id,
+            self.sandbox_policy_digest,
+            self.validation_receipt_id,
+            self.charged_sandbox_creations,
+            self.charged_validation_processes,
         )
         if self.worker_policy_digest is None and any(
             value not in (0, None) for value in production_fields
@@ -808,11 +833,16 @@ class ControllerAttempt:
             "worker_policy_digest": self.worker_policy_digest,
             "charged_model_calls": self.charged_model_calls,
             "charged_execution_actions": self.charged_execution_actions,
+            "charged_sandbox_creations": self.charged_sandbox_creations,
+            "charged_validation_processes": self.charged_validation_processes,
             "application_transaction_id": self.application_transaction_id,
             "proposal_digest": self.proposal_digest,
             "worker_phase": self.worker_phase,
             "worker_outcome_code": self.worker_outcome_code,
             "final_evidence_digest": self.final_evidence_digest,
+            "validation_transaction_id": self.validation_transaction_id,
+            "sandbox_policy_digest": self.sandbox_policy_digest,
+            "validation_receipt_id": self.validation_receipt_id,
         }
 
 
@@ -1144,8 +1174,17 @@ def _controller_attempt_from_dict(data: dict[str, Any]) -> ControllerAttempt:
         "proposal_digest", "worker_phase", "worker_outcome_code",
         "final_evidence_digest",
     }
+    sandbox = {
+        "validation_transaction_id", "sandbox_policy_digest",
+        "validation_receipt_id", "charged_sandbox_creations",
+        "charged_validation_processes",
+    }
     actual = set(data)
-    if actual != required and actual != required | production:
+    if frozenset(actual) not in {
+        frozenset(required),
+        frozenset(required | production),
+        frozenset(required | production | sandbox),
+    }:
         raise RunValidationError("controller attempt fields are invalid")
     return ControllerAttempt(
         attempt_id=data["attempt_id"],
@@ -1171,6 +1210,11 @@ def _controller_attempt_from_dict(data: dict[str, Any]) -> ControllerAttempt:
         worker_phase=data.get("worker_phase"),
         worker_outcome_code=data.get("worker_outcome_code"),
         final_evidence_digest=data.get("final_evidence_digest"),
+        validation_transaction_id=data.get("validation_transaction_id"),
+        sandbox_policy_digest=data.get("sandbox_policy_digest"),
+        validation_receipt_id=data.get("validation_receipt_id"),
+        charged_sandbox_creations=data.get("charged_sandbox_creations", 0),
+        charged_validation_processes=data.get("charged_validation_processes", 0),
     )
 
 

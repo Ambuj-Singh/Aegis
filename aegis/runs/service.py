@@ -492,7 +492,9 @@ class RunService:
         """Durably charge one production action before it can begin."""
 
         canonical_run_id(attempt_id)
-        if action not in {"model_call", "application", "validation_process"}:
+        if action not in {
+            "model_call", "application", "validation_sandbox", "validation_process"
+        }:
             raise RunServiceError("controller action category is invalid")
 
         def update(record: RunRecord) -> RunRecord:
@@ -518,10 +520,24 @@ class RunService:
                 charged = replace(
                     attempt,
                     charged_execution_actions=attempt.charged_execution_actions + 1,
+                    charged_sandbox_creations=(
+                        attempt.charged_sandbox_creations + 1
+                        if action == "validation_sandbox"
+                        else attempt.charged_sandbox_creations
+                    ),
+                    charged_validation_processes=(
+                        attempt.charged_validation_processes + 1
+                        if action == "validation_process"
+                        else attempt.charged_validation_processes
+                    ),
                     worker_phase=(
                         "application_charged"
                         if action == "application"
-                        else "validation_charged"
+                        else (
+                            "validation_sandbox_charged"
+                            if action == "validation_sandbox"
+                            else "validation_charged"
+                        )
                     ),
                 )
             now_dt, now = self._now_parts(state.last_accepted_clock_utc)
@@ -561,6 +577,9 @@ class RunService:
         application_transaction_id: str | None = None,
         proposal_digest: str | None = None,
         final_evidence_digest: str | None = None,
+        validation_transaction_id: str | None = None,
+        sandbox_policy_digest: str | None = None,
+        validation_receipt_id: str | None = None,
     ) -> RunRecord:
         """Record only bounded production reconciliation evidence."""
 
@@ -569,6 +588,11 @@ class RunService:
             validate_sha256(proposal_digest, "proposal digest")
         if final_evidence_digest is not None:
             validate_sha256(final_evidence_digest, "worker final evidence digest")
+        if sandbox_policy_digest is not None:
+            validate_sha256(sandbox_policy_digest, "sandbox policy digest")
+        for value in (validation_transaction_id, validation_receipt_id):
+            if value is not None:
+                canonical_run_id(value)
 
         def update(record: RunRecord) -> RunRecord:
             state = record.state
@@ -588,6 +612,11 @@ class RunService:
                 ),
                 proposal_digest=proposal_digest or attempt.proposal_digest,
                 final_evidence_digest=final_evidence_digest or attempt.final_evidence_digest,
+                validation_transaction_id=(
+                    validation_transaction_id or attempt.validation_transaction_id
+                ),
+                sandbox_policy_digest=sandbox_policy_digest or attempt.sandbox_policy_digest,
+                validation_receipt_id=validation_receipt_id or attempt.validation_receipt_id,
             )
             return self._replace_with_audit_state(
                 record,
