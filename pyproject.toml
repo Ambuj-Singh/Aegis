@@ -54,4 +54,5 @@ testpaths = ["tests"]
 markers = [
     "beta: end-to-end beta acceptance coverage",
     "clean_install: package build and isolated-install coverage",
+    "real_sandbox: requires every production sandbox capability and trusted runtime",
 ]

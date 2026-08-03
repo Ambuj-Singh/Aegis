@@ -103,6 +103,16 @@ Explicit internal production iteration (no public CLI)
   -> at most two pre-charged isolated Python-syntax processes
   -> deterministic evidence reviewer
   -> reviewer approval: checkpoint/safe point; rejection: verified rollback
+
+Optional internal behavioral validation (no public CLI)
+  -> immutable `python_pytest_explicit_v1` recipe ID only
+  -> active fail-closed Linux capability and trusted-runtime verification
+  -> Aegis-selected explicit repository test paths
+  -> workspace-catalog reservation + persisted validation transaction
+  -> copied and independently fingerprinted safe workspace projection
+  -> verified backend containment before durable process charge
+  -> bounded finalized receipt after process-tree and cleanup verification
+  -> pass: deterministic review; failure: existing verified rollback
 ```
 
 The `project scan` command uses only the scanner and does not construct or write
@@ -220,6 +230,32 @@ workspace record, not a worker journal. Their phases are `preimages_captured`,
 projected tree. The immutable committed baseline checkpoint is the durable
 rollback material. Interrupted transactions are restored before a pending
 attempt can be resolved or replayed.
+
+Validation adds no database or independent quota catalog. One active validation
+transaction and at most 64 recent finalized receipts live in the workspace
+record; older receipts compact through the domain-separated
+`AEGIS-VALIDATION-RECEIPT-ARCHIVE-V1` chain. Input and writable reservations
+are categories of the existing workspace reservation. The catalog lock checks
+the 2 GiB outer ceiling and a 768 MiB validation sub-ceiling atomically. Four
+maximum 192 MiB reservations fit exactly; each includes at most 127 MiB copied
+input, 63 MiB private writable capacity, and 2 MiB metadata/overhead.
+
+The Linux backend is fail closed. Project code may execute only after a small
+Aegis-owned supervisor verifies user, mount, PID and network namespaces,
+private propagation, pivot root, enumerated read-only input/runtime binds,
+private tmpfs/proc/minimal devices, UID/GID mapping and capability drop,
+rlimits, `no_new_privs`, a verified x86-64 libseccomp default-deny policy, final
+namespace identities, and a delegated cgroup v2 subtree with pids, memory, CPU
+accounting and `cgroup.kill`. The active Aegis environment, PATH, host/user/
+project environments, editable installs, and package caches are never trusted
+runtimes. Any missing control produces `sandbox_unavailable` before project
+code is imported.
+
+Run and workspace locking remain independent. A run-record lock is acquired
+and released alone. Workspace/sandbox order is catalog lock, workspace lock,
+sandbox runtime lock, then cgroup operation. No callback into `RunService`
+occurs while a workspace lock is held; durable transaction IDs reconcile the
+separate records without a cross-store transaction claim.
 
 Production model, application, and validation-process counters are charged in
 the run record before the corresponding non-replayable action. Written-byte

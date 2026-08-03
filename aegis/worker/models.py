@@ -69,6 +69,8 @@ class WorkerOutcome(StrEnum):
     VALIDATION_NOT_PERMITTED = "validation_not_permitted"
     VALIDATION_FAILED = "validation_failed"
     VALIDATION_TIMEOUT = "validation_timeout"
+    SANDBOX_UNAVAILABLE = "sandbox_unavailable"
+    DEPENDENCY_UNAVAILABLE = "dependency_unavailable"
     REVIEWER_REJECTED = "reviewer_rejected"
     APPROVAL_REQUIRED = "approval_required"
     WORKER_CONTRACT_VIOLATION = "worker_contract_violation"
@@ -82,6 +84,7 @@ class WorkerPhase(StrEnum):
     PARSED = "parsed"
     APPLICATION_CHARGED = "application_charged"
     APPLICATION = "application"
+    SANDBOX = "sandbox"
     VALIDATION_CHARGED = "validation_charged"
     VALIDATION = "validation"
     REVIEW = "review"
@@ -103,6 +106,7 @@ class WorkerPolicy:
     allow_unanalyzed_extensions: tuple[str, ...] = ()
     require_validation: bool = True
     model_timeout_seconds: int = MAX_MODEL_SECONDS
+    allowed_validation_recipes: tuple[str, ...] = ("python_syntax",)
 
     def __post_init__(self) -> None:
         if self.provider_kind != "local_ollama":
@@ -138,6 +142,17 @@ class WorkerPolicy:
         for suffix in self.allow_unanalyzed_extensions:
             if not suffix.startswith(".") or len(suffix.encode("utf-8")) > 32:
                 raise ValueError("unanalyzed extension grant is invalid")
+        if (
+            not self.allowed_validation_recipes
+            or len(self.allowed_validation_recipes) > 2
+            or tuple(sorted(set(self.allowed_validation_recipes)))
+            != self.allowed_validation_recipes
+            or any(
+                item not in {"python_syntax", "python_pytest_explicit_v1"}
+                for item in self.allowed_validation_recipes
+            )
+        ):
+            raise ValueError("worker validation recipes are invalid")
 
     @property
     def digest(self) -> str:
@@ -147,6 +162,7 @@ class WorkerPolicy:
             + canonical_json_bytes(
                 {
                     "allow_unanalyzed_extensions": list(self.allow_unanalyzed_extensions),
+                    "allowed_validation_recipes": list(self.allowed_validation_recipes),
                     "model_name_sha256": hashlib.sha256(self.model_name.encode()).hexdigest(),
                     "model_timeout_seconds": self.model_timeout_seconds,
                     "provider_endpoint_sha256": hashlib.sha256(endpoint.encode()).hexdigest(),
@@ -273,6 +289,9 @@ class ActionMeter(Protocol):
         transaction_id: str | None = None,
         proposal_digest: str | None = None,
         evidence_digest: str | None = None,
+        validation_transaction_id: str | None = None,
+        sandbox_policy_digest: str | None = None,
+        validation_receipt_id: str | None = None,
     ) -> None: ...
 
 

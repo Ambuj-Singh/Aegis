@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 
 from aegis.project.safety import reject_symlink_components
 from aegis.runs.store import canonical_json_bytes
+from aegis.sandbox.models import ValidationReceiptArchive
 from aegis.workspaces.models import (
     MAX_AGGREGATE_RESERVED_BYTES,
     MAX_AUDIT_EVENTS,
@@ -168,6 +169,9 @@ class WorkspaceService:
             restore_transaction=None,
             discard_transaction=None,
             application_transaction=None,
+            validation_transaction=None,
+            validation_receipt_archive=ValidationReceiptArchive(),
+            recent_validation_receipts=(),
             audit=(),
             next_audit_sequence=1,
             retired_controller_checkpoint_archive=RetiredControllerCheckpointArchive(
@@ -721,7 +725,7 @@ class WorkspaceService:
         *,
         maximum: int,
     ) -> CapabilityListing:
-        if isinstance(maximum, bool) or not isinstance(maximum, int) or not 1 <= maximum <= 1_000:
+        if isinstance(maximum, bool) or not isinstance(maximum, int) or not 1 <= maximum <= 2_000:
             raise WorkspaceValidationError("capability listing limit is invalid")
         record, binding = self._validate_capability(capability)
         root_path = self.store.tree_directory(record.workspace_id)
@@ -927,6 +931,8 @@ class WorkspaceService:
         if type(changes) is not tuple or not 1 <= len(changes) <= 10:
             raise WorkspaceValidationError("application change count is invalid")
         record, binding = self._validate_capability(capability)
+        if record.validation_transaction is not None:
+            raise WorkspaceServiceError("validation transaction prevents workspace mutation")
         (
             _workspace_id, _run_id, _revision, lease_id, owner_id, _expiry,
             baseline_fingerprint, policy_digest, attempt_id, baseline_checkpoint_id,
@@ -1513,6 +1519,8 @@ class WorkspaceService:
                 raise WorkspaceServiceError("workspace has no active lease to recover")
             if current.restore_transaction is not None or current.discard_transaction is not None:
                 raise WorkspaceServiceError("workspace transaction prevents lease recovery")
+            if current.validation_transaction is not None:
+                raise WorkspaceServiceError("validation recovery must complete before lease recovery")
             if expected_lease_id is not None and (
                 current.lease.lease_id != expected_lease_id
                 or current.lease.owner_id != expected_owner_id
@@ -1638,6 +1646,8 @@ class WorkspaceService:
             raise WorkspaceValidationError("controller checkpoint iteration is invalid")
         checkpoint_id = str(UUID(hex=intent_fingerprint[:32]))
         observed_record = self.store.read(workspace_id)
+        if observed_record.validation_transaction is not None:
+            raise WorkspaceServiceError("validation transaction prevents checkpoint creation")
         if (
             observed_record.revision != expected_revision
             or observed_record.lifecycle is not WorkspaceLifecycle.LEASED
@@ -2507,6 +2517,8 @@ class WorkspaceService:
         expected_revision: int,
     ) -> WorkspaceOperationOutcome:
         def begin(current: WorkspaceRecord) -> WorkspaceRecord:
+            if current.validation_transaction is not None:
+                raise WorkspaceServiceError("validation transaction prevents discard")
             if current.lifecycle in {
                 WorkspaceLifecycle.LEASED,
                 WorkspaceLifecycle.RESTORING,
@@ -2815,6 +2827,8 @@ class WorkspaceService:
             raise WorkspaceServiceError("active workspace lease prevents this operation")
         if record.restore_transaction is not None:
             raise WorkspaceServiceError("unresolved restore transaction prevents this operation")
+        if record.validation_transaction is not None:
+            raise WorkspaceServiceError("unresolved validation transaction prevents this operation")
 
     @staticmethod
     def _checkpoint(

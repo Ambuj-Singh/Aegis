@@ -18,6 +18,13 @@ from uuid import uuid4
 from aegis import config
 from aegis.runs.locking import existing_lock, exclusive_lock, require_supported_platform
 from aegis.runs.store import canonical_json_bytes
+from aegis.sandbox.models import (
+    MAX_AGGREGATE_VALIDATION_RESERVATION_BYTES,
+    MAX_ACTIVE_SANDBOXES,
+    ValidationReceiptArchive,
+    finalized_receipt_from_dict,
+    validation_transaction_from_dict,
+)
 from aegis.workspaces.models import (
     DEFAULT_LIST_LIMIT,
     FORMAT_VERSION,
@@ -184,6 +191,7 @@ class WorkspaceStore:
                     created_data = True
                     (workspace_dir / "checkpoints").mkdir(mode=0o700)
                     (workspace_dir / "applications").mkdir(mode=0o700)
+                    (workspace_dir / "validations").mkdir(mode=0o700)
                     self._write_owner_marker(record)
                     lock_path = self.locks_directory / f"{record.workspace_id}.lock"
                     descriptor = os.open(
@@ -320,6 +328,27 @@ class WorkspaceStore:
                     if replacement.revision != current.revision + 1:
                         raise WorkspaceStoreError("workspace mutation must advance one revision")
                     records = self._read_all_records()
+                    validation_reserved = sum(
+                        item.validation_transaction.reservation_bytes
+                        for item in records
+                        if item.workspace_id != workspace_id
+                        and item.validation_transaction is not None
+                    ) + (
+                        0
+                        if replacement.validation_transaction is None
+                        else replacement.validation_transaction.reservation_bytes
+                    )
+                    if validation_reserved > MAX_AGGREGATE_VALIDATION_RESERVATION_BYTES:
+                        raise WorkspaceStoreError(
+                            "aggregate validation reservation exceeds 768 MiB"
+                        )
+                    active_validations = sum(
+                        item.validation_transaction is not None
+                        for item in records
+                        if item.workspace_id != workspace_id
+                    ) + (replacement.validation_transaction is not None)
+                    if active_validations > MAX_ACTIVE_SANDBOXES:
+                        raise WorkspaceStoreError("active validation sandbox limit is exhausted")
                     increase = replacement.reserved_bytes - current.reserved_bytes
                     if increase > 0:
                         self._check_reservation(
@@ -472,6 +501,14 @@ class WorkspaceStore:
         if re.fullmatch(r"application-[0-9a-f-]{36}", staging_name) is None:
             raise WorkspaceValidationError("application staging name is invalid")
         return self.applications_directory(workspace_id) / staging_name
+
+    def validations_directory(self, workspace_id: str) -> Path:
+        return self.workspace_directory(workspace_id) / "validations"
+
+    def validation_directory(self, workspace_id: str, staging_name: str) -> Path:
+        if re.fullmatch(r"validation-[0-9a-f-]{36}", staging_name) is None:
+            raise WorkspaceValidationError("validation staging name is invalid")
+        return self.validations_directory(workspace_id) / staging_name
 
     def checkpoint_directory(self, workspace_id: str, checkpoint_id: str) -> Path:
         return self.checkpoints_directory(workspace_id) / validate_uuid(
@@ -1061,6 +1098,9 @@ def workspace_record_from_dict(raw: Any) -> WorkspaceRecord:
     expected = {
         "audit",
         "application_transaction",
+        "validation_transaction",
+        "validation_receipt_archive",
+        "recent_validation_receipts",
         "checkpoint_runtime",
         "checkpoints",
         "created_at_utc",
@@ -1083,10 +1123,13 @@ def workspace_record_from_dict(raw: Any) -> WorkspaceRecord:
         "retired_controller_checkpoint_archive",
         "recent_retired_controller_checkpoints",
     }
-    if not isinstance(raw, dict) or frozenset(raw) not in {
-        frozenset(expected),
-        frozenset(expected - {"application_transaction"}),
-    }:
+    legacy_optional = {
+        "application_transaction", "validation_transaction",
+        "validation_receipt_archive", "recent_validation_receipts",
+    }
+    if not isinstance(raw, dict) or not set(raw).issubset(expected) or not (
+        expected - legacy_optional
+    ).issubset(raw):
         raise WorkspaceValidationError("workspace record fields are invalid")
     source = _mapping(raw["source_identity"], "source identity")
     limits = _mapping(raw["limits"], "projection limits")
@@ -1094,6 +1137,7 @@ def workspace_record_from_dict(raw: Any) -> WorkspaceRecord:
     transaction_raw = raw["restore_transaction"]
     discard_raw = raw["discard_transaction"]
     application_raw = raw.get("application_transaction")
+    validation_raw = raw.get("validation_transaction")
     return WorkspaceRecord(
         workspace_id=raw["workspace_id"],
         run_id=raw["run_id"],
@@ -1173,6 +1217,19 @@ def workspace_record_from_dict(raw: Any) -> WorkspaceRecord:
                 rollback_reserved_bytes=application_raw["rollback_reserved_bytes"],
                 changed_path_digests=tuple(application_raw["changed_path_digests"]),
             )
+        ),
+        validation_transaction=(
+            None if validation_raw is None else validation_transaction_from_dict(validation_raw)
+        ),
+        validation_receipt_archive=ValidationReceiptArchive(
+            **raw.get(
+                "validation_receipt_archive",
+                {"archived_count": 0, "cumulative_sha256": ValidationReceiptArchive().cumulative_sha256},
+            )
+        ),
+        recent_validation_receipts=tuple(
+            finalized_receipt_from_dict(item)
+            for item in raw.get("recent_validation_receipts", ())
         ),
         audit=tuple(
             WorkspaceAuditEvent(

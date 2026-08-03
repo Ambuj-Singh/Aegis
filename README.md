@@ -200,6 +200,12 @@ reported as a review failure; an already applied patch remains applied.
   Python static checks, applies one crash-recoverable workspace transaction,
   optionally runs the narrow isolated Python-syntax recipe, and performs a
   deterministic evidence review before controller checkpoint commitment.
+- A fail-closed behavioral-validation foundation with immutable pytest recipe
+  policy, active Linux capability probing, trusted-runtime identity contracts,
+  deterministic Aegis-owned test selection, copied validation inputs, workspace-
+  owned reservations and transactions, bounded finalized receipts, redaction,
+  cleanup/recovery coordination, and production-worker outcome mapping. This is
+  not evidence that behavioral pytest is operational on a particular host.
 
 ## Incomplete or deliberately disabled
 
@@ -220,6 +226,12 @@ reported as a review failure; an already applied patch remains applied.
   remediation loop, project-test execution, Git operation, dependency install,
   source restoration, external network provider, scheduler, or daemon. The
   older injected worker remains test-only.
+- `python_pytest_explicit_v1` is unavailable unless an administrator has
+  separately provided a verified read-only validation runtime and a delegated
+  cgroup v2 subtree, and every mandatory namespace, pivot-root, mount, cgroup-
+  kill, and seccomp probe succeeds. Missing any control returns
+  `sandbox_unavailable`; syntax validation is never a weaker project-execution
+  fallback.
 
 Controller invocations are synchronous and finite: at most 8 iterations, a
 16 KiB canonical iteration result, 64 semantic observations, 2 recovery
@@ -257,6 +269,13 @@ can be released. Validation is separate: its only recipe passes proposed Python
 bytes to an Aegis-owned isolated-interpreter AST helper. It fails closed unless
 POSIX resource limits and a new network namespace can be established. It does
 not run pytest or import workspace modules.
+
+Behavioral validation never accepts a command, executable, argv, environment,
+mount, selector, or resource limit from the model. Aegis derives explicit test
+files, copies the safe workspace projection under stricter limits, and requires
+a finalized cleanup-verified receipt before review. Fake-backend tests prove
+orchestration only; real isolation evidence comes exclusively from marked tests
+on a host with the complete trusted runtime and kernel capabilities.
 
 ## Beta safety and limitations
 

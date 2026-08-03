@@ -224,10 +224,19 @@ def parse_proposal(raw: bytes, capability: WorkspaceRootCapability) -> Productio
         raise ProposalError("proposal validation request count is invalid")
     validations: list[ValidationRequest] = []
     for item in raw_validation:
-        if not isinstance(item, dict) or set(item) != {"recipe", "paths"}:
+        if not isinstance(item, dict) or set(item) not in (
+            {"recipe", "paths"}, {"recipe"}
+        ):
             raise ProposalError("validation request fields are invalid")
-        if item["recipe"] != "python_syntax" or not isinstance(item["paths"], list):
+        if item["recipe"] not in {"python_syntax", "python_pytest_explicit_v1"}:
             raise ProposalError("validation recipe is unsupported")
+        if item["recipe"] == "python_pytest_explicit_v1":
+            if set(item) != {"recipe"}:
+                raise ProposalError("behavioral validation paths are selected only by Aegis")
+            validations.append(ValidationRequest(item["recipe"], ()))
+            continue
+        if set(item) != {"recipe", "paths"} or not isinstance(item["paths"], list):
+            raise ProposalError("syntax validation paths are invalid")
         paths = tuple(unicodedata.normalize("NFC", value) for value in item["paths"] if isinstance(value, str))
         if len(paths) != len(item["paths"]) or not paths or len(paths) > MAX_PROPOSAL_CHANGES:
             raise ProposalError("validation paths are invalid")
